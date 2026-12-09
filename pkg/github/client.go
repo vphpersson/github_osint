@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 
 	altshiftErrors "github.com/altshiftab/utils_go/pkg/errors"
@@ -66,7 +67,7 @@ func (c *Client) ListRepositories(ctx context.Context, username string, options 
 		}.Encode()
 		urlString := u.String()
 
-		fetchOptions := append(c.config.FetchOptions, options...)
+		fetchOptions := slices.Concat(c.config.FetchOptions, options)
 		_, repositories, err := altshiftHttpUtils.FetchJson[[]*repository.Repository](ctx, urlString, fetchOptions...)
 		if err != nil {
 			return nil, altshiftErrors.New(fmt.Errorf("fetch json: %w", err), urlString)
@@ -103,7 +104,7 @@ func (c *Client) ListBranches(ctx context.Context, fullName string, options ...f
 		}.Encode()
 		urlString := u.String()
 
-		fetchOptions := append(c.config.FetchOptions, options...)
+		fetchOptions := slices.Concat(c.config.FetchOptions, options)
 		_, branches, err := altshiftHttpUtils.FetchJson[[]*branch.Branch](ctx, urlString, fetchOptions...)
 		if err != nil {
 			return nil, altshiftErrors.New(fmt.Errorf("fetch json: %w", err), urlString)
@@ -152,8 +153,11 @@ func (c *Client) ListCommits(ctx context.Context, fullName string, branchName st
 		u.RawQuery = query.Encode()
 		urlString := u.String()
 
-		fetchOptions := append(c.config.FetchOptions, options...)
-		fetchOptions = append(fetchOptions, fetch_config.WithSkipErrorOnStatus(true))
+		fetchOptions := slices.Concat(
+			c.config.FetchOptions,
+			options,
+			[]fetch_config.Option{fetch_config.WithSkipErrorOnStatus(true)},
+		)
 
 		response, commits, err := altshiftHttpUtils.FetchJson[[]*commit.Commit](ctx, urlString, fetchOptions...)
 		if err != nil {
