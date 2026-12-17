@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/mail"
 	"os"
 	"slices"
 	"strings"
@@ -106,6 +107,89 @@ func isBlockedRepository(err error) bool {
 	return ok && statusCodeError.StatusCode == http.StatusUnavailableForLegalReasons
 }
 
+// authorEmailQuery returns the commit search query for the commits an email address authored. The address is refused
+// unless it is a bare one, since anything else in it, a space above all, would be read as more of the query.
+func authorEmailQuery(emailAddress string) (string, error) {
+	address, err := mail.ParseAddress(emailAddress)
+	if err != nil {
+		return "", altshiftErrors.NewWithTrace(
+			fmt.Errorf("%w: mail parse address: %w", altshiftErrors.ErrValidationError, err),
+			emailAddress,
+		)
+	}
+	if address.Address != emailAddress || strings.ContainsAny(emailAddress, " \t\r\n") {
+		return "", altshiftErrors.NewWithTrace(
+			fmt.Errorf("%w: not a bare email address", altshiftErrors.ErrValidationError),
+			emailAddress,
+		)
+	}
+
+	return "author-email:" + emailAddress, nil
+}
+
+// repositoryNames returns the full names of the repositories the commits are in, sorted, each once.
+func repositoryNames(items []*commit.SearchItem) []string {
+	var names []string
+	for _, item := range items {
+		if item == nil || item.Repository == nil || item.Repository.FullName == "" {
+			continue
+		}
+		names = append(names, item.Repository.FullName)
+	}
+	slices.Sort(names)
+
+	return slices.Compact(names)
+}
+
+// ownerLines returns the owners of the repositories the commits are in, sorted, each once, as its login and whether
+// it is a user or an organization.
+func ownerLines(items []*commit.SearchItem) []string {
+	var lines []string
+	for _, item := range items {
+		if item == nil || item.Repository == nil || item.Repository.Owner == nil || item.Repository.Owner.Login == "" {
+			continue
+		}
+		owner := item.Repository.Owner
+		lines = append(lines, owner.Login+"\t"+owner.Type)
+	}
+	slices.Sort(lines)
+
+	return slices.Compact(lines)
+}
+
+// searchEmailAddress prints where the commits an email address authored are: the repositories, or their owners.
+func searchEmailAddress(ctx context.Context, client *github.Client, emailAddress string, owners bool) error {
+	query, err := authorEmailQuery(emailAddress)
+	if err != nil {
+		return err
+	}
+
+	result, err := client.SearchCommits(ctx, query)
+	if err != nil {
+		return altshiftErrors.New(fmt.Errorf("search commits: %w", err), query)
+	}
+
+	if result.TotalCount > len(result.Items) {
+		slog.Warn(fmt.Sprintf(
+			"GitHub served %d of the %d matching commits. The output is incomplete.",
+			len(result.Items), result.TotalCount,
+		))
+	}
+	if result.Incomplete {
+		slog.Warn("GitHub's search timed out. The output may be incomplete.")
+	}
+
+	lines := repositoryNames(result.Items)
+	if owners {
+		lines = ownerLines(result.Items)
+	}
+	if len(lines) != 0 {
+		fmt.Println(strings.Join(lines, "\n"))
+	}
+
+	return nil
+}
+
 func main() {
 	logger := &altshiftErrorLogger.Logger{
 		Logger: slog.New(
@@ -129,18 +213,51 @@ func main() {
 	var accessToken string
 	var repoUser string
 	var perRepo bool
+	var emailAddress string
+	var owners bool
 
-	parser := &argument_parser.Parser{
-		Description: "List the authors that appear in the commit history of a user's repositories.\n\n" +
-			"The information is obtained by making requests with the GitHub REST API. " +
-			"One must authenticate using a personal access token to avoid traffic limitations.\n" +
-			"Scans all branches of a repository. " +
-			"In case the repository is forked, only commits made after the fork date are examined.",
+	userGroup := &argument_parser.Group{
+		Title: "Scanning a user's repositories",
 		Options: []option.Option{
-			option.NewStringOption('t', "access-token", "A GitHub personal access token.", true, &accessToken),
-			option.NewStringOption('r', "repo-user", "The username of the GitHub user whose repositories to scan.", true, &repoUser),
+			option.NewStringOption('r', "repo-user", "The username of the GitHub user whose repositories to scan.", false, &repoUser),
 			option.NewBoolOption('p', "per-repo", "Show commit authors per repository.", false, &perRepo),
 		},
+	}
+	emailAddressGroup := &argument_parser.Group{
+		Title: "Searching for an email address's commits",
+		Options: []option.Option{
+			option.NewStringOption('e', "email-address", "The email address whose commits to search for. The repositories they are in are listed.", false, &emailAddress),
+			option.NewBoolOption('o', "owners", "List the owners of the repositories, users and organizations, rather than the repositories.", false, &owners),
+		},
+	}
+
+	parser := &argument_parser.Parser{
+		Description: "List the authors that appear in the commit history of a user's repositories, " +
+			"or where on GitHub the commits authored with an email address are.\n\n" +
+			"The information is obtained by making requests with the GitHub REST API. " +
+			"One must authenticate using a personal access token to avoid traffic limitations.\n" +
+			"A user's repositories are scanned in all branches. " +
+			"In case the repository is forked, only commits made after the fork date are examined.\n" +
+			"An email address is looked up with GitHub's commit search, which covers default branches only, " +
+			"leaves out most forks and serves at most 1000 commits.",
+		Options: slices.Concat(
+			[]option.Option{
+				option.NewStringOption('t', "access-token", "A GitHub personal access token.", true, &accessToken),
+			},
+			userGroup.Options,
+			emailAddressGroup.Options,
+		),
+		Groups: []*argument_parser.Group{userGroup, emailAddressGroup},
+		ExclusiveGroups: []*argument_parser.ExclusiveGroup{
+			{Groups: []*argument_parser.Group{userGroup, emailAddressGroup}, Required: true},
+		},
+	}
+
+	if err := parser.Validate(); err != nil {
+		logger.FatalWithExitingMessage(
+			"The argument parser is declared wrongly.",
+			altshiftErrors.New(fmt.Errorf("validate: %w", err)),
+		)
 	}
 
 	if err := parser.Parse(); err != nil {
@@ -153,7 +270,7 @@ func main() {
 		)
 	}
 
-	if accessToken == "" || repoUser == "" {
+	if accessToken == "" || (repoUser == "" && emailAddress == "") {
 		fmt.Fprint(os.Stderr, parser.FormatHelp())
 		os.Exit(1)
 	}
@@ -169,6 +286,17 @@ func main() {
 	)
 
 	ctx := context.Background()
+
+	if emailAddress != "" {
+		if err := searchEmailAddress(ctx, client, emailAddress, owners); err != nil {
+			logger.FatalWithExitingMessage(
+				"An error occurred when searching for the email address's commits.",
+				altshiftErrors.New(fmt.Errorf("search email address: %w", err), emailAddress),
+			)
+		}
+
+		return
+	}
 
 	repositories, err := client.ListRepositories(ctx, repoUser)
 	if err != nil {

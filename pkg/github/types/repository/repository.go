@@ -2,6 +2,8 @@ package repository
 
 type Owner struct {
 	Login string `json:"login"`
+	// Type is "User" or "Organization".
+	Type string `json:"type"`
 }
 
 type Repository struct {

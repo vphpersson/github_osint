@@ -11,6 +11,7 @@ import (
 
 	altshiftErrors "github.com/altshiftab/utils_go/pkg/errors"
 	"github.com/altshiftab/utils_go/pkg/errors/types/empty_error"
+	"github.com/altshiftab/utils_go/pkg/errors/types/nil_error"
 	altshiftHttpErrors "github.com/altshiftab/utils_go/pkg/http/errors"
 	"github.com/altshiftab/utils_go/pkg/http/types/fetch_config"
 	altshiftHttpUtils "github.com/altshiftab/utils_go/pkg/http/utils"
@@ -24,6 +25,9 @@ import (
 const perPageParameter = "per_page"
 
 const MaxNumResultsPerPage = 100
+
+// MaxNumSearchResults is how many results GitHub serves of a search, however many match.
+const MaxNumSearchResults = 1000
 
 var defaultBaseUrl = &url.URL{
 	Scheme: "https",
@@ -184,6 +188,52 @@ func (c *Client) ListCommits(ctx context.Context, fullName string, branchName st
 	}
 
 	return allCommits, nil
+}
+
+// SearchCommits fetches the commits matching a query in GitHub's commit search syntax, handling pagination. The search
+// covers default branches only, and GitHub serves at most MaxNumSearchResults of the matches; the result's TotalCount
+// says how many there are.
+func (c *Client) SearchCommits(ctx context.Context, query string, options ...fetch_config.Option) (*commit.SearchResult, error) {
+	if query == "" {
+		return nil, altshiftErrors.NewWithTrace(empty_error.New("query"))
+	}
+
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("context err: %w", err)
+	}
+
+	result := &commit.SearchResult{}
+
+	for pageNumber := 1; ; pageNumber++ {
+		u := *c.baseUrl
+		u.Path += "search/commits"
+		u.RawQuery = url.Values{
+			"q":              {query},
+			perPageParameter: {strconv.Itoa(MaxNumResultsPerPage)},
+			"page":           {strconv.Itoa(pageNumber)},
+		}.Encode()
+		urlString := u.String()
+
+		fetchOptions := slices.Concat(c.config.FetchOptions, options)
+		_, page, err := altshiftHttpUtils.FetchJson[*commit.SearchPage](ctx, urlString, fetchOptions...)
+		if err != nil {
+			return nil, altshiftErrors.New(fmt.Errorf("fetch json: %w", err), urlString)
+		}
+		if page == nil {
+			return nil, altshiftErrors.NewWithTrace(nil_error.New("search page"), urlString)
+		}
+
+		result.TotalCount = page.TotalCount
+		result.Incomplete = result.Incomplete || page.IncompleteResults
+		result.Items = append(result.Items, page.Items...)
+
+		// A page past the last one GitHub serves is answered with 422.
+		if len(page.Items) < MaxNumResultsPerPage || len(result.Items) >= min(page.TotalCount, MaxNumSearchResults) {
+			break
+		}
+	}
+
+	return result, nil
 }
 
 // ListRepositories fetches all repositories, ignoring a non-2xx status code, which may occur if the user does not
