@@ -4,12 +4,15 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"slices"
 	"testing"
 
 	altshiftErrors "github.com/altshiftab/utils_go/pkg/errors"
 	altshiftHttpErrors "github.com/altshiftab/utils_go/pkg/http/errors"
 
+	"github.com/Motmedel/github_osint/pkg/github"
 	"github.com/Motmedel/github_osint/pkg/github/types/commit"
 	"github.com/Motmedel/github_osint/pkg/github/types/repository"
 )
@@ -63,21 +66,21 @@ func TestIsBlockedRepository(t *testing.T) {
 	}
 }
 
-func TestAuthorEmailQuery(t *testing.T) {
+func TestEmailQueries(t *testing.T) {
 	t.Parallel()
 
 	testCases := []struct {
 		name          string
 		emailAddress  string
-		expected      string
+		expected      []string
 		expectedError bool
 	}{
-		{name: "bare address", emailAddress: "user@example.com", expected: "author-email:user@example.com"},
-		{name: "plus tag", emailAddress: "user+tag@example.com", expected: "author-email:user+tag@example.com"},
+		{name: "bare address", emailAddress: "user@example.com", expected: []string{"author-email:user@example.com", "committer-email:user@example.com"}},
+		{name: "plus tag", emailAddress: "user+tag@example.com", expected: []string{"author-email:user+tag@example.com", "committer-email:user+tag@example.com"}},
 		{
 			name:         "noreply address",
 			emailAddress: "1234+user@users.noreply.example.net",
-			expected:     "author-email:1234+user@users.noreply.example.net",
+			expected:     []string{"author-email:1234+user@users.noreply.example.net", "committer-email:1234+user@users.noreply.example.net"},
 		},
 		{name: "empty", expectedError: true},
 		{name: "no domain", emailAddress: "user", expectedError: true},
@@ -94,15 +97,15 @@ func TestAuthorEmailQuery(t *testing.T) {
 		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
 
-			got, err := authorEmailQuery(testCase.emailAddress)
+			got, err := emailQueries(testCase.emailAddress)
 			if (err != nil) != testCase.expectedError {
-				t.Fatalf("authorEmailQuery() error = %v, expected an error: %v", err, testCase.expectedError)
+				t.Fatalf("emailQueries() error = %v, expected an error: %v", err, testCase.expectedError)
 			}
 			if err != nil && !errors.Is(err, altshiftErrors.ErrValidationError) {
-				t.Errorf("authorEmailQuery() error = %v, expected a validation error", err)
+				t.Errorf("emailQueries() error = %v, expected a validation error", err)
 			}
-			if got != testCase.expected {
-				t.Errorf("authorEmailQuery() = %q, expected %q", got, testCase.expected)
+			if !slices.Equal(got, testCase.expected) {
+				t.Errorf("emailQueries() = %q, expected %q", got, testCase.expected)
 			}
 		})
 	}
@@ -159,6 +162,82 @@ func TestSearchItemLines(t *testing.T) {
 			}
 			if got := ownerLines(testCase.items); !slices.Equal(got, testCase.expectedOwners) {
 				t.Errorf("ownerLines() = %q, expected %q", got, testCase.expectedOwners)
+			}
+		})
+	}
+}
+
+// TestSearchEmailAddressCommits checks that the commits an address only authored and those it only committed are
+// both found, and that a failure of either search fails the whole.
+func TestSearchEmailAddressCommits(t *testing.T) {
+	t.Parallel()
+
+	const page = `{"total_count": 1, "items": [{"repository": {"full_name": %q, "owner": {"login": %q, "type": %q}}}]}`
+
+	testCases := []struct {
+		name                 string
+		responses            map[string]string
+		expectedRepositories []string
+		expectedOwners       []string
+		expectedError        bool
+	}{
+		{
+			name: "authored in one repository and committed in another",
+			responses: map[string]string{
+				"author-email:user@example.com":    fmt.Sprintf(page, "user/written", "user", "User"),
+				"committer-email:user@example.com": fmt.Sprintf(page, "organization/maintained", "organization", "Organization"),
+			},
+			expectedRepositories: []string{"organization/maintained", "user/written"},
+			expectedOwners:       []string{"organization\tOrganization", "user\tUser"},
+		},
+		{
+			name: "authored and committed in the same repository",
+			responses: map[string]string{
+				"author-email:user@example.com":    fmt.Sprintf(page, "user/written", "user", "User"),
+				"committer-email:user@example.com": fmt.Sprintf(page, "user/written", "user", "User"),
+			},
+			expectedRepositories: []string{"user/written"},
+			expectedOwners:       []string{"user\tUser"},
+		},
+		{
+			name: "the committer search fails",
+			responses: map[string]string{
+				"author-email:user@example.com": fmt.Sprintf(page, "user/written", "user", "User"),
+			},
+			expectedError: true,
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+				response, ok := testCase.responses[request.URL.Query().Get("q")]
+				if !ok {
+					writer.WriteHeader(http.StatusUnprocessableEntity)
+					return
+				}
+				writer.Header().Set("Content-Type", "application/json")
+				_, _ = writer.Write([]byte(response))
+			}))
+			t.Cleanup(server.Close)
+
+			baseUrl, err := url.Parse(server.URL)
+			if err != nil {
+				t.Fatalf("parse the server's url: %v", err)
+			}
+
+			items, err := searchEmailAddressCommits(t.Context(), github.NewClientWithBaseUrl(baseUrl), "user@example.com")
+			if (err != nil) != testCase.expectedError {
+				t.Fatalf("searchEmailAddressCommits() error = %v, expected an error: %v", err, testCase.expectedError)
+			}
+
+			if got := repositoryNames(items); !slices.Equal(got, testCase.expectedRepositories) {
+				t.Errorf("repositories = %q, expected %q", got, testCase.expectedRepositories)
+			}
+			if got := ownerLines(items); !slices.Equal(got, testCase.expectedOwners) {
+				t.Errorf("owners = %q, expected %q", got, testCase.expectedOwners)
 			}
 		})
 	}
