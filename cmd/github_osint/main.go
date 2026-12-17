@@ -9,6 +9,7 @@ import (
 	"net/mail"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -26,6 +27,9 @@ import (
 	"github.com/Motmedel/github_osint/pkg/github/types/commit"
 	"github.com/Motmedel/github_osint/pkg/github/types/repository"
 )
+
+// defaultMaxCommits keeps a search for an address with millions of commits from running for hours.
+const defaultMaxCommits = 10000
 
 type CommitAuthor struct {
 	Name         string
@@ -106,10 +110,16 @@ func isBlockedRepository(err error) bool {
 	return ok && statusCodeError.StatusCode == http.StatusUnavailableForLegalReasons
 }
 
-// emailQueries returns the commit search queries for the commits an email address authored and for those it
-// committed, which differ where one applied, rebased or merged the work of another. The address is refused unless it
-// is a bare one, since anything else in it, a space above all, would be read as more of the query.
-func emailQueries(emailAddress string) ([]string, error) {
+// emailSearch is a commit search for an email address, and the date its matches are told apart by.
+type emailSearch struct {
+	query     string
+	qualifier github.DateQualifier
+}
+
+// emailSearches returns the commit searches for the commits an email address authored and for those it committed,
+// which differ where one applied, rebased or merged the work of another. The address is refused unless it is a bare
+// one, since anything else in it, a space above all, would be read as more of the query.
+func emailSearches(emailAddress string) ([]*emailSearch, error) {
 	address, err := mail.ParseAddress(emailAddress)
 	if err != nil {
 		return nil, altshiftErrors.NewWithTrace(
@@ -124,7 +134,10 @@ func emailQueries(emailAddress string) ([]string, error) {
 		)
 	}
 
-	return []string{"author-email:" + emailAddress, "committer-email:" + emailAddress}, nil
+	return []*emailSearch{
+		{query: "author-email:" + emailAddress, qualifier: github.AuthorDate},
+		{query: "committer-email:" + emailAddress, qualifier: github.CommitterDate},
+	}, nil
 }
 
 // repositoryNames returns the full names of the repositories the commits are in, sorted, each once.
@@ -158,37 +171,47 @@ func ownerLines(items []*commit.SearchItem) []string {
 }
 
 // searchEmailAddressCommits returns the commits an email address authored or committed, as GitHub's commit search
-// serves them. A commit the address both authored and committed is in the result twice.
-func searchEmailAddressCommits(ctx context.Context, client *github.Client, emailAddress string) ([]*commit.SearchItem, error) {
-	queries, err := emailQueries(emailAddress)
+// serves them, at most maxCommits of each where that is positive. A commit the address both authored and committed is
+// in the result twice.
+func searchEmailAddressCommits(
+	ctx context.Context,
+	client *github.Client,
+	emailAddress string,
+	maxCommits int,
+) ([]*commit.SearchItem, error) {
+	searches, err := emailSearches(emailAddress)
 	if err != nil {
 		return nil, err
 	}
 
 	// One search after the other: GitHub refuses requests made side by side under its secondary rate limits.
-	results := make([]*commit.SearchResult, 0, len(queries))
-	for _, query := range queries {
-		result, err := client.SearchCommits(ctx, query)
-		if err != nil {
-			return nil, altshiftErrors.New(fmt.Errorf("search commits: %w", err), query)
-		}
-		results = append(results, result)
-	}
-
 	var items []*commit.SearchItem
-	for index, result := range results {
-		if result == nil {
-			continue
+	for _, search := range searches {
+		result, err := client.SearchAllCommits(ctx, search.query, search.qualifier, maxCommits)
+		if err != nil {
+			return nil, altshiftErrors.New(fmt.Errorf("search all commits: %w", err), search.query)
 		}
 
-		if result.TotalCount > len(result.Items) {
+		switch {
+		case result.Limited:
+			slog.Warn(fmt.Sprintf(
+				"Stopped at %d of the %d commits matching %s. The output is incomplete; --max-commits raises the limit.",
+				len(result.Items), result.TotalCount, search.query,
+			))
+		case result.TotalCount > len(result.Items):
 			slog.Warn(fmt.Sprintf(
 				"GitHub served %d of the %d commits matching %s. The output is incomplete.",
-				len(result.Items), result.TotalCount, queries[index],
+				len(result.Items), result.TotalCount, search.query,
+			))
+		}
+		if result.Skipped {
+			slog.Warn(fmt.Sprintf(
+				"More commits matching %s share one second than GitHub serves of a search. Some were passed over.",
+				search.query,
 			))
 		}
 		if result.Incomplete {
-			slog.Warn(fmt.Sprintf("GitHub's search for %s timed out. The output may be incomplete.", queries[index]))
+			slog.Warn(fmt.Sprintf("GitHub's search for %s timed out. The output may be incomplete.", search.query))
 		}
 
 		items = append(items, result.Items...)
@@ -199,8 +222,14 @@ func searchEmailAddressCommits(ctx context.Context, client *github.Client, email
 
 // searchEmailAddress prints where the commits an email address authored or committed are: the repositories, or
 // their owners.
-func searchEmailAddress(ctx context.Context, client *github.Client, emailAddress string, owners bool) error {
-	items, err := searchEmailAddressCommits(ctx, client, emailAddress)
+func searchEmailAddress(
+	ctx context.Context,
+	client *github.Client,
+	emailAddress string,
+	owners bool,
+	maxCommits int,
+) error {
+	items, err := searchEmailAddressCommits(ctx, client, emailAddress, maxCommits)
 	if err != nil {
 		return err
 	}
@@ -241,6 +270,7 @@ func main() {
 	var perRepo bool
 	var emailAddress string
 	var owners bool
+	var maxCommits int
 
 	userGroup := &argument_parser.Group{
 		Title: "Scanning a user's repositories",
@@ -254,6 +284,10 @@ func main() {
 		Options: []option.Option{
 			option.NewStringOption('e', "email-address", "The email address whose commits, authored or committed, to search for. The repositories they are in are listed.", false, &emailAddress),
 			option.NewBoolOption('o', "owners", "List the owners of the repositories, users and organizations, rather than the repositories.", false, &owners),
+			option.WithDefault(
+				option.NewIntOption('m', "max-commits", "The most commits to fetch of those authored, and of those committed. 0 fetches them all, which takes about a minute per 3000.", false, &maxCommits),
+				strconv.Itoa(defaultMaxCommits),
+			),
 		},
 	}
 
@@ -264,8 +298,8 @@ func main() {
 			"One must authenticate using a personal access token to avoid traffic limitations.\n" +
 			"A user's repositories are scanned in all branches. " +
 			"In case the repository is forked, only commits made after the fork date are examined.\n" +
-			"An email address is looked up with GitHub's commit search, which covers default branches only, " +
-			"leaves out most forks and serves at most 1000 commits.",
+			"An email address is looked up with GitHub's commit search, which covers default branches only " +
+			"and leaves out most forks.",
 		Options: slices.Concat(
 			[]option.Option{
 				option.NewStringOption('t', "access-token", "A GitHub personal access token.", true, &accessToken),
@@ -314,7 +348,7 @@ func main() {
 	ctx := context.Background()
 
 	if emailAddress != "" {
-		if err := searchEmailAddress(ctx, client, emailAddress, owners); err != nil {
+		if err := searchEmailAddress(ctx, client, emailAddress, owners, maxCommits); err != nil {
 			logger.FatalWithExitingMessage(
 				"An error occurred when searching for the email address's commits.",
 				altshiftErrors.New(fmt.Errorf("search email address: %w", err), emailAddress),

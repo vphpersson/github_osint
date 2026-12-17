@@ -67,7 +67,7 @@ func TestIsBlockedRepository(t *testing.T) {
 	}
 }
 
-func TestEmailQueries(t *testing.T) {
+func TestEmailSearches(t *testing.T) {
 	t.Parallel()
 
 	testCases := []struct {
@@ -98,15 +98,25 @@ func TestEmailQueries(t *testing.T) {
 		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
 
-			got, err := emailQueries(testCase.emailAddress)
+			searches, err := emailSearches(testCase.emailAddress)
 			if (err != nil) != testCase.expectedError {
-				t.Fatalf("emailQueries() error = %v, expected an error: %v", err, testCase.expectedError)
+				t.Fatalf("emailSearches() error = %v, expected an error: %v", err, testCase.expectedError)
 			}
 			if err != nil && !errors.Is(err, altshiftErrors.ErrValidationError) {
-				t.Errorf("emailQueries() error = %v, expected a validation error", err)
+				t.Errorf("emailSearches() error = %v, expected a validation error", err)
+			}
+
+			var got []string
+			var qualifiers []github.DateQualifier
+			for _, search := range searches {
+				got = append(got, search.query)
+				qualifiers = append(qualifiers, search.qualifier)
 			}
 			if !slices.Equal(got, testCase.expected) {
-				t.Errorf("emailQueries() = %q, expected %q", got, testCase.expected)
+				t.Errorf("emailSearches() queries = %q, expected %q", got, testCase.expected)
+			}
+			if err == nil && !slices.Equal(qualifiers, []github.DateQualifier{github.AuthorDate, github.CommitterDate}) {
+				t.Errorf("emailSearches() qualifiers = %q, expected the author's date, then the committer's", qualifiers)
 			}
 		})
 	}
@@ -229,7 +239,7 @@ func TestSearchEmailAddressCommits(t *testing.T) {
 				t.Fatalf("parse the server's url: %v", err)
 			}
 
-			items, err := searchEmailAddressCommits(t.Context(), github.NewClientWithBaseUrl(baseUrl, github_config.WithSearchInterval(0)), "user@example.com")
+			items, err := searchEmailAddressCommits(t.Context(), github.NewClientWithBaseUrl(baseUrl, github_config.WithSearchInterval(0)), "user@example.com", 0)
 			if (err != nil) != testCase.expectedError {
 				t.Fatalf("searchEmailAddressCommits() error = %v, expected an error: %v", err, testCase.expectedError)
 			}

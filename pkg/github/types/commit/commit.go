@@ -5,10 +5,13 @@ import "github.com/Motmedel/github_osint/pkg/github/types/repository"
 type Author struct {
 	Name  string `json:"name"`
 	Email string `json:"email"`
+	// Date is when the commit was authored or committed, in RFC 3339.
+	Date string `json:"date"`
 }
 
 type CommitData struct {
-	Author *Author `json:"author"`
+	Author    *Author `json:"author"`
+	Committer *Author `json:"committer"`
 }
 
 type Commit struct {
@@ -37,10 +40,15 @@ type SearchPage struct {
 
 // SearchResult is what a search found, over all the pages GitHub serves of it.
 type SearchResult struct {
-	// TotalCount is how many commits match, which is more than len(Items) when GitHub serves only
-	// the first of them.
+	// TotalCount is how many commits match, which is more than len(Items) when not all of them
+	// were fetched.
 	TotalCount int
 	// Incomplete is whether GitHub's search timed out on some page, leaving matches out.
 	Incomplete bool
-	Items      []*SearchItem
+	// Limited is whether the search stopped at the limit it was given.
+	Limited bool
+	// Skipped is whether commits may have been passed over: more of them share one second than
+	// GitHub serves of a search, or one's date could not be read.
+	Skipped bool
+	Items   []*SearchItem
 }

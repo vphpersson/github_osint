@@ -223,10 +223,50 @@ func (c *Client) ListCommits(ctx context.Context, fullName string, branchName st
 	return allCommits, nil
 }
 
+// DateQualifier names the date a commit search is ordered and narrowed by.
+type DateQualifier string
+
+const (
+	AuthorDate    DateQualifier = "author-date"
+	CommitterDate DateQualifier = "committer-date"
+)
+
+// date returns the date of a search item that the qualifier is about.
+func (qualifier DateQualifier) date(item *commit.SearchItem) (time.Time, bool) {
+	if item == nil || item.Commit == nil {
+		return time.Time{}, false
+	}
+
+	who := item.Commit.Author
+	if qualifier == CommitterDate {
+		who = item.Commit.Committer
+	}
+	if who == nil {
+		return time.Time{}, false
+	}
+
+	date, err := time.Parse(time.RFC3339, who.Date)
+	if err != nil {
+		return time.Time{}, false
+	}
+
+	return date, true
+}
+
 // SearchCommits fetches the commits matching a query in GitHub's commit search syntax, handling pagination. The search
 // covers default branches only, and GitHub serves at most MaxNumSearchResults of the matches; the result's TotalCount
 // says how many there are. Search requests are spaced by the configured interval, across calls.
 func (c *Client) SearchCommits(ctx context.Context, query string, options ...fetch_config.Option) (*commit.SearchResult, error) {
+	return c.searchCommits(ctx, query, "", options...)
+}
+
+// searchCommits is SearchCommits with the matches oldest first by the date a qualifier names, where one is given.
+func (c *Client) searchCommits(
+	ctx context.Context,
+	query string,
+	sort DateQualifier,
+	options ...fetch_config.Option,
+) (*commit.SearchResult, error) {
 	if query == "" {
 		return nil, altshiftErrors.NewWithTrace(empty_error.New("query"))
 	}
@@ -238,13 +278,19 @@ func (c *Client) SearchCommits(ctx context.Context, query string, options ...fet
 	result := &commit.SearchResult{}
 
 	for pageNumber := 1; ; pageNumber++ {
-		u := *c.baseUrl
-		u.Path += "search/commits"
-		u.RawQuery = url.Values{
+		values := url.Values{
 			"q":              {query},
 			perPageParameter: {strconv.Itoa(MaxNumResultsPerPage)},
 			"page":           {strconv.Itoa(pageNumber)},
-		}.Encode()
+		}
+		if sort != "" {
+			values.Set("sort", string(sort))
+			values.Set("order", "asc")
+		}
+
+		u := *c.baseUrl
+		u.Path += "search/commits"
+		u.RawQuery = values.Encode()
 		urlString := u.String()
 
 		if err := c.waitForSearch(ctx); err != nil {
@@ -271,6 +317,113 @@ func (c *Client) SearchCommits(ctx context.Context, query string, options ...fet
 	}
 
 	return result, nil
+}
+
+// SearchAllCommits fetches the commits matching a query beyond the MaxNumSearchResults GitHub serves of one search.
+// It takes them oldest first by the date the qualifier names and, when a search is cut short, searches again from the
+// date of the last commit it got, until one is not cut short. It stops once it has limit commits, where limit is
+// positive: an address may have more commits than can be waited for.
+//
+// More commits in one second than GitHub serves of a search cannot be told apart by date, so the rest of that second
+// is passed over, which the result's Skipped says.
+func (c *Client) SearchAllCommits(
+	ctx context.Context,
+	query string,
+	qualifier DateQualifier,
+	limit int,
+	options ...fetch_config.Option,
+) (*commit.SearchResult, error) {
+	if query == "" {
+		return nil, altshiftErrors.NewWithTrace(empty_error.New("query"))
+	}
+	if qualifier == "" {
+		return nil, altshiftErrors.NewWithTrace(empty_error.New("qualifier"))
+	}
+
+	type key struct {
+		repository string
+		sha        string
+	}
+
+	result := &commit.SearchResult{}
+	seen := make(map[key]struct{})
+
+	var from time.Time
+	var roundsWithoutNew int
+	for round := 0; ; round++ {
+		roundQuery := query
+		if round != 0 {
+			roundQuery += " " + string(qualifier) + ":>=" + from.UTC().Format(time.RFC3339)
+		}
+
+		roundResult, err := c.searchCommits(ctx, roundQuery, qualifier, options...)
+		if err != nil {
+			return nil, altshiftErrors.New(fmt.Errorf("search commits: %w", err), roundQuery)
+		}
+
+		if round == 0 {
+			result.TotalCount = roundResult.TotalCount
+		}
+		result.Incomplete = result.Incomplete || roundResult.Incomplete
+
+		// A round starts at the second the one before it ended in, so it begins with commits already had.
+		numBefore := len(result.Items)
+		for _, item := range roundResult.Items {
+			if item == nil {
+				continue
+			}
+
+			itemKey := key{sha: item.Sha}
+			if item.Repository != nil {
+				itemKey.repository = item.Repository.FullName
+			}
+			if _, ok := seen[itemKey]; ok {
+				continue
+			}
+			seen[itemKey] = struct{}{}
+
+			result.Items = append(result.Items, item)
+		}
+
+		if limit > 0 && len(result.Items) >= limit {
+			result.Limited = len(result.Items) > limit || len(roundResult.Items) < roundResult.TotalCount
+			result.Items = result.Items[:limit]
+
+			return result, nil
+		}
+
+		if len(roundResult.Items) == 0 || len(roundResult.Items) >= roundResult.TotalCount {
+			return result, nil
+		}
+
+		// One round of nothing new is a second holding more than a search serves, which the next round steps past.
+		// Two on end is a search that does not narrow or order as asked, which would never finish.
+		if len(result.Items) == numBefore {
+			roundsWithoutNew++
+		} else {
+			roundsWithoutNew = 0
+		}
+		if roundsWithoutNew > 1 {
+			result.Skipped = true
+
+			return result, nil
+		}
+
+		last, ok := qualifier.date(roundResult.Items[len(roundResult.Items)-1])
+		if !ok {
+			result.Skipped = true
+
+			return result, nil
+		}
+		last = last.Truncate(time.Second)
+
+		if round != 0 && !last.After(from) {
+			// The whole round was within one second, so asking from it again would go nowhere.
+			result.Skipped = true
+			last = from.Add(time.Second)
+		}
+		from = last
+	}
 }
 
 // ListRepositories fetches all repositories, ignoring a non-2xx status code, which may occur if the user does not
