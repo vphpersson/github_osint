@@ -8,6 +8,8 @@ import (
 	"net/url"
 	"slices"
 	"strconv"
+	"sync"
+	"time"
 
 	altshiftErrors "github.com/altshiftab/utils_go/pkg/errors"
 	"github.com/altshiftab/utils_go/pkg/errors/types/empty_error"
@@ -37,6 +39,37 @@ var defaultBaseUrl = &url.URL{
 type Client struct {
 	baseUrl *url.URL
 	config  *github_config.Config
+
+	searchMutex sync.Mutex
+	// nextSearch is when the next search request may start.
+	nextSearch time.Time
+}
+
+// waitForSearch returns when the next search request may be made, which is the configured interval after the last
+// one started, or with the context's error if it ends first.
+func (c *Client) waitForSearch(ctx context.Context) error {
+	c.searchMutex.Lock()
+	now := time.Now()
+	start := now
+	if c.nextSearch.After(now) {
+		start = c.nextSearch
+	}
+	c.nextSearch = start.Add(c.config.SearchInterval)
+	c.searchMutex.Unlock()
+
+	if start.Equal(now) {
+		return nil
+	}
+
+	timer := time.NewTimer(start.Sub(now))
+	defer timer.Stop()
+
+	select {
+	case <-ctx.Done():
+		return fmt.Errorf("context err: %w", ctx.Err())
+	case <-timer.C:
+		return nil
+	}
 }
 
 func NewClient(options ...github_config.Option) *Client {
@@ -192,7 +225,7 @@ func (c *Client) ListCommits(ctx context.Context, fullName string, branchName st
 
 // SearchCommits fetches the commits matching a query in GitHub's commit search syntax, handling pagination. The search
 // covers default branches only, and GitHub serves at most MaxNumSearchResults of the matches; the result's TotalCount
-// says how many there are.
+// says how many there are. Search requests are spaced by the configured interval, across calls.
 func (c *Client) SearchCommits(ctx context.Context, query string, options ...fetch_config.Option) (*commit.SearchResult, error) {
 	if query == "" {
 		return nil, altshiftErrors.NewWithTrace(empty_error.New("query"))
@@ -213,6 +246,10 @@ func (c *Client) SearchCommits(ctx context.Context, query string, options ...fet
 			"page":           {strconv.Itoa(pageNumber)},
 		}.Encode()
 		urlString := u.String()
+
+		if err := c.waitForSearch(ctx); err != nil {
+			return nil, err
+		}
 
 		fetchOptions := slices.Concat(c.config.FetchOptions, options)
 		_, page, err := altshiftHttpUtils.FetchJson[*commit.SearchPage](ctx, urlString, fetchOptions...)

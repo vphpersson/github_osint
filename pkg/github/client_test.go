@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/Motmedel/github_osint/pkg/github/github_config"
 	"github.com/altshiftab/utils_go/pkg/http/types/fetch_config"
@@ -193,7 +195,7 @@ func TestSearchCommits(t *testing.T) {
 			}
 
 			const query = "author-email:user@example.com"
-			result, err := NewClientWithBaseUrl(baseUrl).SearchCommits(t.Context(), query)
+			result, err := NewClientWithBaseUrl(baseUrl, github_config.WithSearchInterval(0)).SearchCommits(t.Context(), query)
 			if (err != nil) != testCase.expectedError {
 				t.Fatalf("SearchCommits() error = %v, expected an error: %v", err, testCase.expectedError)
 			}
@@ -235,5 +237,55 @@ func TestSearchCommitsEmptyQuery(t *testing.T) {
 
 	if _, err := NewClient().SearchCommits(t.Context(), ""); err == nil {
 		t.Error("SearchCommits() with an empty query returned no error")
+	}
+}
+
+// TestSearchCommitsAreSpaced checks, in a bubble's fake time, that search requests start no closer than the interval,
+// across calls as well as across the pages of one, and that a cancelled context ends the wait.
+func TestSearchCommitsAreSpaced(t *testing.T) {
+	t.Parallel()
+
+	const interval = 2 * time.Second
+
+	testCases := []struct {
+		name string
+		// calls is how many pages each search in turn has.
+		calls []int
+	}{
+		{name: "one page", calls: []int{1}},
+		{name: "three pages", calls: []int{3}},
+		{name: "two searches", calls: []int{2, 1}},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			synctest.Test(t, func(t *testing.T) {
+				client := NewClient(github_config.WithSearchInterval(interval))
+
+				var starts []time.Time
+				for _, pages := range testCase.calls {
+					for range pages {
+						if err := client.waitForSearch(t.Context()); err != nil {
+							t.Fatalf("waitForSearch(): %v", err)
+						}
+						starts = append(starts, time.Now())
+					}
+				}
+
+				for index := 1; index < len(starts); index++ {
+					if got := starts[index].Sub(starts[index-1]); got != interval {
+						t.Errorf("request %d started %v after the one before it, expected %v", index, got, interval)
+					}
+				}
+
+				ctx, cancel := context.WithCancel(t.Context())
+				cancel()
+				if err := client.waitForSearch(ctx); err == nil {
+					t.Error("waitForSearch() with a cancelled context returned no error")
+				}
+			})
+		})
 	}
 }

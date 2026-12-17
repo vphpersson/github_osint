@@ -3,6 +3,7 @@ package github_config
 import (
 	"maps"
 	"testing"
+	"time"
 
 	"github.com/altshiftab/utils_go/pkg/http/types/fetch_config"
 )
@@ -55,6 +56,30 @@ func TestNew(t *testing.T) {
 			got := fetch_config.New(config.FetchOptions...).Headers
 			if !maps.Equal(got, testCase.expectedHeaders) {
 				t.Errorf("headers = %v, expected %v", got, testCase.expectedHeaders)
+			}
+		})
+	}
+}
+
+func TestSearchInterval(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name     string
+		options  []Option
+		expected time.Duration
+	}{
+		{name: "default", expected: DefaultSearchInterval},
+		{name: "set", options: []Option{WithSearchInterval(time.Minute)}, expected: time.Minute},
+		{name: "none", options: []Option{WithSearchInterval(0)}},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			if got := New(testCase.options...).SearchInterval; got != testCase.expected {
+				t.Errorf("SearchInterval = %v, expected %v", got, testCase.expected)
 			}
 		})
 	}

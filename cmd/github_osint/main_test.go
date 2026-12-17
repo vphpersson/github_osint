@@ -13,6 +13,7 @@ import (
 	altshiftHttpErrors "github.com/altshiftab/utils_go/pkg/http/errors"
 
 	"github.com/Motmedel/github_osint/pkg/github"
+	"github.com/Motmedel/github_osint/pkg/github/github_config"
 	"github.com/Motmedel/github_osint/pkg/github/types/commit"
 	"github.com/Motmedel/github_osint/pkg/github/types/repository"
 )
@@ -228,7 +229,7 @@ func TestSearchEmailAddressCommits(t *testing.T) {
 				t.Fatalf("parse the server's url: %v", err)
 			}
 
-			items, err := searchEmailAddressCommits(t.Context(), github.NewClientWithBaseUrl(baseUrl), "user@example.com")
+			items, err := searchEmailAddressCommits(t.Context(), github.NewClientWithBaseUrl(baseUrl, github_config.WithSearchInterval(0)), "user@example.com")
 			if (err != nil) != testCase.expectedError {
 				t.Fatalf("searchEmailAddressCommits() error = %v, expected an error: %v", err, testCase.expectedError)
 			}

@@ -18,10 +18,8 @@ import (
 	altshiftErrors "github.com/altshiftab/utils_go/pkg/errors"
 	altshiftHttpErrors "github.com/altshiftab/utils_go/pkg/http/errors"
 	"github.com/altshiftab/utils_go/pkg/http/types/fetch_config"
-	"github.com/altshiftab/utils_go/pkg/http/types/fetch_config/retry_config"
 	altshiftLog "github.com/altshiftab/utils_go/pkg/log"
 	altshiftErrorLogger "github.com/altshiftab/utils_go/pkg/log/error_logger"
-	altshiftErrgroup "github.com/altshiftab/utils_go/pkg/sync/errgroup"
 
 	"github.com/Motmedel/github_osint/pkg/github"
 	"github.com/Motmedel/github_osint/pkg/github/github_config"
@@ -167,23 +165,14 @@ func searchEmailAddressCommits(ctx context.Context, client *github.Client, email
 		return nil, err
 	}
 
-	results := make([]*commit.SearchResult, len(queries))
-
-	group, groupCtx := altshiftErrgroup.WithContext(ctx)
-	group.SetLimit(len(queries))
-	for index, query := range queries {
-		group.Go(func() error {
-			result, err := client.SearchCommits(groupCtx, query)
-			if err != nil {
-				return altshiftErrors.New(fmt.Errorf("search commits: %w", err), query)
-			}
-			results[index] = result
-
-			return nil
-		})
-	}
-	if err := group.Wait(); err != nil {
-		return nil, err
+	// One search after the other: GitHub refuses requests made side by side under its secondary rate limits.
+	results := make([]*commit.SearchResult, 0, len(queries))
+	for _, query := range queries {
+		result, err := client.SearchCommits(ctx, query)
+		if err != nil {
+			return nil, altshiftErrors.New(fmt.Errorf("search commits: %w", err), query)
+		}
+		results = append(results, result)
 	}
 
 	var items []*commit.SearchItem
@@ -318,7 +307,7 @@ func main() {
 				"Authorization": "Bearer " + accessToken,
 				"Accept":        "application/vnd.github.v3+json",
 			}),
-			fetch_config.WithRetryConfig(retry_config.New()),
+			fetch_config.WithRetryConfig(github.NewRetryConfig()),
 		),
 	)
 
