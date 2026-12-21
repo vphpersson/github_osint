@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/mail"
@@ -170,26 +171,54 @@ func ownerLines(items []*commit.SearchItem) []string {
 	return slices.Compact(lines)
 }
 
-// searchEmailAddressCommits returns the commits an email address authored or committed, as GitHub's commit search
-// serves them, at most maxCommits of each where that is positive. A commit the address both authored and committed is
-// in the result twice.
+// linePrinter writes where commits are, the repositories or their owners, each on a line the first time it is met.
+type linePrinter struct {
+	writer io.Writer
+	owners bool
+	seen   map[string]struct{}
+}
+
+// print writes a line for what the commits are in and no earlier commit was.
+func (printer *linePrinter) print(items []*commit.SearchItem) {
+	lines := repositoryNames(items)
+	if printer.owners {
+		lines = ownerLines(items)
+	}
+
+	if printer.seen == nil {
+		printer.seen = make(map[string]struct{})
+	}
+	for _, line := range lines {
+		if _, ok := printer.seen[line]; ok {
+			continue
+		}
+		printer.seen[line] = struct{}{}
+
+		// A line that cannot be written, to a closed pipe say, is not worth ending the search over.
+		_, _ = fmt.Fprintln(printer.writer, line)
+	}
+}
+
+// searchEmailAddressCommits hands the commits an email address authored or committed to onItems, a page at a time as
+// GitHub's commit search serves them, at most maxCommits of each where that is positive. A commit the address both
+// authored and committed is handed over twice.
 func searchEmailAddressCommits(
 	ctx context.Context,
 	client *github.Client,
 	emailAddress string,
 	maxCommits int,
-) ([]*commit.SearchItem, error) {
+	onItems func(items []*commit.SearchItem),
+) error {
 	searches, err := emailSearches(emailAddress)
 	if err != nil {
-		return nil, err
+		return err
 	}
 
 	// One search after the other: GitHub refuses requests made side by side under its secondary rate limits.
-	var items []*commit.SearchItem
 	for _, search := range searches {
-		result, err := client.SearchAllCommits(ctx, search.query, search.qualifier, maxCommits)
+		result, err := client.SearchAllCommitsFunc(ctx, search.query, search.qualifier, maxCommits, onItems)
 		if err != nil {
-			return nil, altshiftErrors.New(fmt.Errorf("search all commits: %w", err), search.query)
+			return altshiftErrors.New(fmt.Errorf("search all commits func: %w", err), search.query)
 		}
 
 		switch {
@@ -213,15 +242,13 @@ func searchEmailAddressCommits(
 		if result.Incomplete {
 			slog.Warn(fmt.Sprintf("GitHub's search for %s timed out. The output may be incomplete.", search.query))
 		}
-
-		items = append(items, result.Items...)
 	}
 
-	return items, nil
+	return nil
 }
 
-// searchEmailAddress prints where the commits an email address authored or committed are: the repositories, or
-// their owners.
+// searchEmailAddress prints where the commits an email address authored or committed are, the repositories or their
+// owners, each as soon as a commit in it is found.
 func searchEmailAddress(
 	ctx context.Context,
 	client *github.Client,
@@ -229,20 +256,9 @@ func searchEmailAddress(
 	owners bool,
 	maxCommits int,
 ) error {
-	items, err := searchEmailAddressCommits(ctx, client, emailAddress, maxCommits)
-	if err != nil {
-		return err
-	}
+	printer := &linePrinter{writer: os.Stdout, owners: owners}
 
-	lines := repositoryNames(items)
-	if owners {
-		lines = ownerLines(items)
-	}
-	if len(lines) != 0 {
-		fmt.Println(strings.Join(lines, "\n"))
-	}
-
-	return nil
+	return searchEmailAddressCommits(ctx, client, emailAddress, maxCommits, printer.print)
 }
 
 func main() {
@@ -282,7 +298,7 @@ func main() {
 	emailAddressGroup := &argument_parser.Group{
 		Title: "Searching for an email address's commits",
 		Options: []option.Option{
-			option.NewStringOption('e', "email-address", "The email address whose commits, authored or committed, to search for. The repositories they are in are listed.", false, &emailAddress),
+			option.NewStringOption('e', "email-address", "The email address whose commits, authored or committed, to search for. The repositories they are in are listed, each as soon as it is found.", false, &emailAddress),
 			option.NewBoolOption('o', "owners", "List the owners of the repositories, users and organizations, rather than the repositories.", false, &owners),
 			option.WithDefault(
 				option.NewIntOption('m', "max-commits", "The most commits to fetch of those authored, and of those committed. 0 fetches them all, which takes about a minute per 3000.", false, &maxCommits),

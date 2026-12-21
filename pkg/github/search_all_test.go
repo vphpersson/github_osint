@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Motmedel/github_osint/pkg/github/github_config"
+	"github.com/Motmedel/github_osint/pkg/github/types/commit"
 )
 
 var searchEpoch = time.Date(2020, time.January, 1, 0, 0, 0, 0, time.UTC)
@@ -165,9 +166,45 @@ func TestSearchAllCommits(t *testing.T) {
 			}
 
 			client := NewClientWithBaseUrl(baseUrl, github_config.WithSearchInterval(0))
-			result, err := client.SearchAllCommits(t.Context(), "author-email:user@example.com", testCase.qualifier, testCase.limit)
+			// What is handed over as it arrives has to be the result, and has to come before the search is over.
+			var streamed []string
+			var calls int
+			result, err := client.SearchAllCommitsFunc(
+				t.Context(),
+				"author-email:user@example.com",
+				testCase.qualifier,
+				testCase.limit,
+				func(items []*commit.SearchItem) {
+					calls++
+					if len(items) == 0 || len(items) > MaxNumResultsPerPage {
+						t.Errorf("handed %d commits at once, expected 1 to %d", len(items), MaxNumResultsPerPage)
+					}
+					for _, item := range items {
+						streamed = append(streamed, item.Sha)
+					}
+				},
+			)
+			if err != nil {
+				t.Fatalf("SearchAllCommitsFunc(): %v", err)
+			}
+
+			var returned []string
+			for _, item := range result.Items {
+				returned = append(returned, item.Sha)
+			}
+			if !slices.Equal(streamed, returned) {
+				t.Errorf("%d commits were handed over as they arrived, which are not the %d of the result", len(streamed), len(returned))
+			}
+			if expectedCalls := (testCase.expectedItems + MaxNumResultsPerPage - 1) / MaxNumResultsPerPage; calls < expectedCalls {
+				t.Errorf("the commits were handed over in %d calls, expected at least %d", calls, expectedCalls)
+			}
+
+			plain, err := client.SearchAllCommits(t.Context(), "author-email:user@example.com", testCase.qualifier, testCase.limit)
 			if err != nil {
 				t.Fatalf("SearchAllCommits(): %v", err)
+			}
+			if len(plain.Items) != len(result.Items) {
+				t.Errorf("SearchAllCommits() returned %d commits, expected %d", len(plain.Items), len(result.Items))
 			}
 
 			if len(result.Items) != testCase.expectedItems {

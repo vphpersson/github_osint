@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"slices"
+	"strings"
 	"testing"
 
 	altshiftErrors "github.com/altshiftab/utils_go/pkg/errors"
@@ -239,9 +240,19 @@ func TestSearchEmailAddressCommits(t *testing.T) {
 				t.Fatalf("parse the server's url: %v", err)
 			}
 
-			items, err := searchEmailAddressCommits(t.Context(), github.NewClientWithBaseUrl(baseUrl, github_config.WithSearchInterval(0)), "user@example.com", 0)
+			var items []*commit.SearchItem
+			err = searchEmailAddressCommits(
+				t.Context(),
+				github.NewClientWithBaseUrl(baseUrl, github_config.WithSearchInterval(0)),
+				"user@example.com",
+				0,
+				func(found []*commit.SearchItem) { items = append(items, found...) },
+			)
 			if (err != nil) != testCase.expectedError {
 				t.Fatalf("searchEmailAddressCommits() error = %v, expected an error: %v", err, testCase.expectedError)
+			}
+			if testCase.expectedError {
+				return
 			}
 
 			if got := repositoryNames(items); !slices.Equal(got, testCase.expectedRepositories) {
@@ -249,6 +260,48 @@ func TestSearchEmailAddressCommits(t *testing.T) {
 			}
 			if got := ownerLines(items); !slices.Equal(got, testCase.expectedOwners) {
 				t.Errorf("owners = %q, expected %q", got, testCase.expectedOwners)
+			}
+		})
+	}
+}
+
+// TestLinePrinter checks that a line is written when its first commit arrives, in the order met, and never again.
+func TestLinePrinter(t *testing.T) {
+	t.Parallel()
+
+	batches := [][]*commit.SearchItem{
+		{searchItem("user/second", "user", "User"), searchItem("user/second", "user", "User")},
+		{searchItem("organization/project", "organization", "Organization"), searchItem("user/second", "user", "User")},
+		{nil, searchItem("user/first", "user", "User")},
+	}
+
+	testCases := []struct {
+		name     string
+		owners   bool
+		expected []string
+	}{
+		{
+			name:     "repositories",
+			expected: []string{"user/second\n", "user/second\norganization/project\n", "user/second\norganization/project\nuser/first\n"},
+		},
+		{
+			name:     "owners",
+			owners:   true,
+			expected: []string{"user\tUser\n", "user\tUser\norganization\tOrganization\n", "user\tUser\norganization\tOrganization\n"},
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			var output strings.Builder
+			printer := &linePrinter{writer: &output, owners: testCase.owners}
+			for index, batch := range batches {
+				printer.print(batch)
+				if got := output.String(); got != testCase.expected[index] {
+					t.Errorf("after batch %d the output is %q, expected %q", index, got, testCase.expected[index])
+				}
 			}
 		})
 	}

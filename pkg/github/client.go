@@ -257,14 +257,16 @@ func (qualifier DateQualifier) date(item *commit.SearchItem) (time.Time, bool) {
 // covers default branches only, and GitHub serves at most MaxNumSearchResults of the matches; the result's TotalCount
 // says how many there are. Search requests are spaced by the configured interval, across calls.
 func (c *Client) SearchCommits(ctx context.Context, query string, options ...fetch_config.Option) (*commit.SearchResult, error) {
-	return c.searchCommits(ctx, query, "", options...)
+	return c.searchCommits(ctx, query, "", nil, options...)
 }
 
-// searchCommits is SearchCommits with the matches oldest first by the date a qualifier names, where one is given.
+// searchCommits is SearchCommits with the matches oldest first by the date a qualifier names, where one is given,
+// and each page handed to onPage, where that is given, as it arrives.
 func (c *Client) searchCommits(
 	ctx context.Context,
 	query string,
 	sort DateQualifier,
+	onPage func(items []*commit.SearchItem),
 	options ...fetch_config.Option,
 ) (*commit.SearchResult, error) {
 	if query == "" {
@@ -309,6 +311,9 @@ func (c *Client) searchCommits(
 		result.TotalCount = page.TotalCount
 		result.Incomplete = result.Incomplete || page.IncompleteResults
 		result.Items = append(result.Items, page.Items...)
+		if onPage != nil {
+			onPage(page.Items)
+		}
 
 		// A page past the last one GitHub serves is answered with 422.
 		if len(page.Items) < MaxNumResultsPerPage || len(result.Items) >= min(page.TotalCount, MaxNumSearchResults) {
@@ -333,6 +338,20 @@ func (c *Client) SearchAllCommits(
 	limit int,
 	options ...fetch_config.Option,
 ) (*commit.SearchResult, error) {
+	return c.SearchAllCommitsFunc(ctx, query, qualifier, limit, nil, options...)
+}
+
+// SearchAllCommitsFunc is SearchAllCommits with the commits also handed to onItems, where that is given, a page at a
+// time as GitHub serves them, rather than only once the last has been fetched. Together the calls get exactly the
+// commits of the result: each once, and none past limit. They are made one at a time, on the calling goroutine.
+func (c *Client) SearchAllCommitsFunc(
+	ctx context.Context,
+	query string,
+	qualifier DateQualifier,
+	limit int,
+	onItems func(items []*commit.SearchItem),
+	options ...fetch_config.Option,
+) (*commit.SearchResult, error) {
 	if query == "" {
 		return nil, altshiftErrors.NewWithTrace(empty_error.New("query"))
 	}
@@ -348,27 +367,10 @@ func (c *Client) SearchAllCommits(
 	result := &commit.SearchResult{}
 	seen := make(map[key]struct{})
 
-	var from time.Time
-	var roundsWithoutNew int
-	for round := 0; ; round++ {
-		roundQuery := query
-		if round != 0 {
-			roundQuery += " " + string(qualifier) + ":>=" + from.UTC().Format(time.RFC3339)
-		}
-
-		roundResult, err := c.searchCommits(ctx, roundQuery, qualifier, options...)
-		if err != nil {
-			return nil, altshiftErrors.New(fmt.Errorf("search commits: %w", err), roundQuery)
-		}
-
-		if round == 0 {
-			result.TotalCount = roundResult.TotalCount
-		}
-		result.Incomplete = result.Incomplete || roundResult.Incomplete
-
-		// A round starts at the second the one before it ended in, so it begins with commits already had.
+	// A round starts at the second the one before it ended in, so it begins with commits already had.
+	add := func(items []*commit.SearchItem) {
 		numBefore := len(result.Items)
-		for _, item := range roundResult.Items {
+		for _, item := range items {
 			if item == nil {
 				continue
 			}
@@ -384,6 +386,38 @@ func (c *Client) SearchAllCommits(
 
 			result.Items = append(result.Items, item)
 		}
+
+		if onItems == nil {
+			return
+		}
+		end := len(result.Items)
+		if limit > 0 {
+			end = min(end, limit)
+		}
+		if numBefore < end {
+			onItems(result.Items[numBefore:end:end])
+		}
+	}
+
+	var from time.Time
+	var roundsWithoutNew int
+	for round := 0; ; round++ {
+		roundQuery := query
+		if round != 0 {
+			roundQuery += " " + string(qualifier) + ":>=" + from.UTC().Format(time.RFC3339)
+		}
+
+		numBefore := len(result.Items)
+
+		roundResult, err := c.searchCommits(ctx, roundQuery, qualifier, add, options...)
+		if err != nil {
+			return nil, altshiftErrors.New(fmt.Errorf("search commits: %w", err), roundQuery)
+		}
+
+		if round == 0 {
+			result.TotalCount = roundResult.TotalCount
+		}
+		result.Incomplete = result.Incomplete || roundResult.Incomplete
 
 		if limit > 0 && len(result.Items) >= limit {
 			result.Limited = len(result.Items) > limit || len(roundResult.Items) < roundResult.TotalCount
