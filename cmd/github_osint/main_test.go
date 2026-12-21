@@ -306,3 +306,157 @@ func TestLinePrinter(t *testing.T) {
 		})
 	}
 }
+
+func authoredCommit(name string, emailAddress string) *commit.Commit {
+	return &commit.Commit{Commit: &commit.CommitData{Author: &commit.Author{Name: name, Email: emailAddress}}}
+}
+
+// TestAuthorPrinter checks that an author is written when its first commit arrives and never again, and that a
+// repository is written whole, apart from the one before it.
+func TestAuthorPrinter(t *testing.T) {
+	t.Parallel()
+
+	t.Run("authors", func(t *testing.T) {
+		t.Parallel()
+
+		steps := []struct {
+			commits  []*commit.Commit
+			expected string
+		}{
+			{
+				commits:  []*commit.Commit{authoredCommit("Second", "second@example.com"), authoredCommit("Second", "second@example.com")},
+				expected: "second@example.com Second\n",
+			},
+			{
+				commits:  []*commit.Commit{nil, {}, authoredCommit("First", "first@example.com"), authoredCommit("Second", "second@example.com")},
+				expected: "second@example.com Second\nfirst@example.com First\n",
+			},
+			{
+				commits:  []*commit.Commit{authoredCommit("Other", "second@example.com")},
+				expected: "second@example.com Second\nfirst@example.com First\nsecond@example.com Other\n",
+			},
+		}
+
+		var output strings.Builder
+		printer := &authorPrinter{writer: &output}
+		for index, step := range steps {
+			printer.printAuthors(step.commits)
+			if got := output.String(); got != step.expected {
+				t.Errorf("after step %d the output is %q, expected %q", index, got, step.expected)
+			}
+		}
+	})
+
+	t.Run("repositories", func(t *testing.T) {
+		t.Parallel()
+
+		steps := []struct {
+			info     *RepositoryInfo
+			expected string
+		}{
+			{
+				info: &RepositoryInfo{
+					Name: "tool",
+					CommitAuthors: map[CommitAuthor]struct{}{
+						{Name: "Second", EmailAddress: "second@example.com"}: {},
+						{Name: "First", EmailAddress: "first@example.com"}:   {},
+					},
+				},
+				expected: "tool\n----\nfirst@example.com First\nsecond@example.com Second\n",
+			},
+			{expected: "tool\n----\nfirst@example.com First\nsecond@example.com Second\n"},
+			{
+				info:     &RepositoryInfo{Name: "empty"},
+				expected: "tool\n----\nfirst@example.com First\nsecond@example.com Second\n\nempty\n-----\n",
+			},
+		}
+
+		var output strings.Builder
+		printer := &authorPrinter{writer: &output}
+		for index, step := range steps {
+			printer.printRepository(step.info)
+			if got := output.String(); got != step.expected {
+				t.Errorf("after step %d the output is %q, expected %q", index, got, step.expected)
+			}
+		}
+	})
+}
+
+// TestProcessRepository checks that the commits of every branch are handed over a page at a time, and that the
+// authors returned are those of the commits handed over.
+func TestProcessRepository(t *testing.T) {
+	t.Parallel()
+
+	const numCommits = 250
+
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("Content-Type", "application/json")
+
+		if strings.HasSuffix(request.URL.Path, "/branches") {
+			_, _ = writer.Write([]byte(`[{"name": "main"}, {"name": "other"}]`))
+			return
+		}
+
+		query := request.URL.Query()
+		var pageNumber int
+		_, _ = fmt.Sscan(query.Get("page"), &pageNumber)
+
+		// Not the name as sent: nothing of the request goes into the response.
+		branchName := "other"
+		if query.Get("sha") == "main" {
+			branchName = "main"
+		}
+
+		var commits []string
+		for index := (pageNumber - 1) * github.MaxNumResultsPerPage; index < min(pageNumber*github.MaxNumResultsPerPage, numCommits); index++ {
+			commits = append(commits, fmt.Sprintf(
+				`{"commit": {"author": {"name": "User", "email": "%s-%d@example.com"}}}`, branchName, index%7,
+			))
+		}
+		_, _ = writer.Write([]byte("[" + strings.Join(commits, ",") + "]"))
+	}))
+	t.Cleanup(server.Close)
+
+	baseUrl, err := url.Parse(server.URL)
+	if err != nil {
+		t.Fatalf("parse the server's url: %v", err)
+	}
+
+	var calls int
+	var output strings.Builder
+	printer := &authorPrinter{writer: &output}
+
+	info, err := processRepository(
+		t.Context(),
+		github.NewClientWithBaseUrl(baseUrl),
+		&repository.Repository{Name: "repository", FullName: "user/repository", Owner: &repository.Owner{Login: "user"}},
+		func(commits []*commit.Commit) {
+			calls++
+			if len(commits) == 0 || len(commits) > github.MaxNumResultsPerPage {
+				t.Errorf("handed %d commits at once, expected 1 to %d", len(commits), github.MaxNumResultsPerPage)
+			}
+			printer.printAuthors(commits)
+		},
+	)
+	if err != nil {
+		t.Fatalf("processRepository(): %v", err)
+	}
+
+	// Three pages a branch.
+	if calls != 6 {
+		t.Errorf("the commits were handed over in %d calls, expected 6", calls)
+	}
+
+	printed := strings.Fields(strings.ReplaceAll(output.String(), " User", ""))
+	slices.Sort(printed)
+
+	var returned []string
+	for author := range info.CommitAuthors {
+		returned = append(returned, author.EmailAddress)
+	}
+	slices.Sort(returned)
+
+	if len(returned) != 14 || !slices.Equal(printed, returned) {
+		t.Errorf("printed %q, returned %q, expected the same 14 authors", printed, returned)
+	}
+}

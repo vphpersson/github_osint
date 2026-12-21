@@ -161,6 +161,20 @@ func (c *Client) ListBranches(ctx context.Context, fullName string, options ...f
 // If since is non-empty, only commits after that date are returned (ISO 8601 format).
 // Returns nil, nil if the repository has no commits (HTTP 409).
 func (c *Client) ListCommits(ctx context.Context, fullName string, branchName string, since string, options ...fetch_config.Option) ([]*commit.Commit, error) {
+	return c.ListCommitsFunc(ctx, fullName, branchName, since, nil, options...)
+}
+
+// ListCommitsFunc is ListCommits with the commits also handed to onCommits, where that is given, a page at a time as
+// GitHub serves them, rather than only once the last has been fetched. The calls are made one at a time, on the
+// calling goroutine.
+func (c *Client) ListCommitsFunc(
+	ctx context.Context,
+	fullName string,
+	branchName string,
+	since string,
+	onCommits func(commits []*commit.Commit),
+	options ...fetch_config.Option,
+) ([]*commit.Commit, error) {
 	if fullName == "" {
 		return nil, altshiftErrors.NewWithTrace(empty_error.New("full name"))
 	}
@@ -214,6 +228,9 @@ func (c *Client) ListCommits(ctx context.Context, fullName string, branchName st
 		}
 
 		allCommits = append(allCommits, commits...)
+		if onCommits != nil && len(commits) != 0 {
+			onCommits(commits)
+		}
 
 		if len(commits) < MaxNumResultsPerPage {
 			break

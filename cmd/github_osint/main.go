@@ -47,10 +47,74 @@ type RepositoryInfo struct {
 	CommitAuthors map[CommitAuthor]struct{}
 }
 
+// String returns the repository's name, underlined, and its commit authors, sorted, a line each.
+func (info *RepositoryInfo) String() string {
+	authorStrings := make([]string, 0, len(info.CommitAuthors))
+	for author := range info.CommitAuthors {
+		authorStrings = append(authorStrings, author.String())
+	}
+	slices.Sort(authorStrings)
+
+	return strings.Join(slices.Concat([]string{info.Name, strings.Repeat("-", len(info.Name))}, authorStrings), "\n")
+}
+
+// authorPrinter writes commit authors as they are met, across repositories scanned side by side: each on a line the
+// first time it is met or, per repository, each repository with its authors once it has been scanned.
+type authorPrinter struct {
+	writer io.Writer
+
+	mutex   sync.Mutex
+	seen    map[CommitAuthor]struct{}
+	printed bool
+}
+
+// printAuthors writes a line for each author of the commits that no earlier commit had.
+func (printer *authorPrinter) printAuthors(commits []*commit.Commit) {
+	printer.mutex.Lock()
+	defer printer.mutex.Unlock()
+
+	if printer.seen == nil {
+		printer.seen = make(map[CommitAuthor]struct{})
+	}
+	for _, c := range commits {
+		author := extractAuthor(c)
+		if author == nil {
+			continue
+		}
+		if _, ok := printer.seen[*author]; ok {
+			continue
+		}
+		printer.seen[*author] = struct{}{}
+
+		// A line that cannot be written, to a closed pipe say, is not worth ending the scan over.
+		_, _ = fmt.Fprintln(printer.writer, author.String())
+	}
+}
+
+// printRepository writes a repository with its authors, a blank line apart from the one before it.
+func (printer *authorPrinter) printRepository(info *RepositoryInfo) {
+	if info == nil {
+		return
+	}
+
+	printer.mutex.Lock()
+	defer printer.mutex.Unlock()
+
+	if printer.printed {
+		_, _ = fmt.Fprintln(printer.writer)
+	}
+	printer.printed = true
+
+	_, _ = fmt.Fprintln(printer.writer, info.String())
+}
+
+// processRepository collects the commit authors of a repository's branches, handing the commits to onCommits, where
+// that is given, a page at a time as they are fetched.
 func processRepository(
 	ctx context.Context,
 	client *github.Client,
 	repo *repository.Repository,
+	onCommits func(commits []*commit.Commit),
 ) (*RepositoryInfo, error) {
 	branches, err := client.ListBranches(ctx, repo.FullName)
 	if err != nil {
@@ -66,7 +130,7 @@ func processRepository(
 	authors := make(map[CommitAuthor]struct{})
 
 	for _, b := range branches {
-		commits, err := client.ListCommits(ctx, repo.FullName, b.Name, since)
+		commits, err := client.ListCommitsFunc(ctx, repo.FullName, b.Name, since, onCommits)
 		if err != nil {
 			return nil, fmt.Errorf("list commits (branch %s): %w", b.Name, err)
 		}
@@ -291,8 +355,8 @@ func main() {
 	userGroup := &argument_parser.Group{
 		Title: "Scanning a user's repositories",
 		Options: []option.Option{
-			option.NewStringOption('r', "repo-user", "The username of the GitHub user whose repositories to scan.", false, &repoUser),
-			option.NewBoolOption('p', "per-repo", "Show commit authors per repository.", false, &perRepo),
+			option.NewStringOption('r', "repo-user", "The username of the GitHub user whose repositories to scan. Each commit author is listed as soon as it is found.", false, &repoUser),
+			option.NewBoolOption('p', "per-repo", "Show commit authors per repository, each repository once it has been scanned.", false, &perRepo),
 		},
 	}
 	emailAddressGroup := &argument_parser.Group{
@@ -382,13 +446,16 @@ func main() {
 		)
 	}
 
-	var mu sync.Mutex
-	var repositoryInfoList []*RepositoryInfo
+	printer := &authorPrinter{writer: os.Stdout}
+	var onCommits func(commits []*commit.Commit)
+	if !perRepo {
+		onCommits = printer.printAuthors
+	}
 
 	var wg sync.WaitGroup
 	for _, repo := range repositories {
 		wg.Go(func() {
-			repoInfo, err := processRepository(ctx, client, repo)
+			repoInfo, err := processRepository(ctx, client, repo, onCommits)
 			if err != nil {
 				if isBlockedRepository(err) {
 					slog.Warn("Access to the repository is blocked. Skipping.", "repository", repo.FullName)
@@ -402,41 +469,11 @@ func main() {
 				return
 			}
 
-			mu.Lock()
-			repositoryInfoList = append(repositoryInfoList, repoInfo)
-			mu.Unlock()
+			if perRepo {
+				printer.printRepository(repoInfo)
+			}
 		})
 	}
 
 	wg.Wait()
-
-	if perRepo {
-		var parts []string
-		for _, repoInfo := range repositoryInfoList {
-			authorStrings := make([]string, 0, len(repoInfo.CommitAuthors))
-			for author := range repoInfo.CommitAuthors {
-				authorStrings = append(authorStrings, author.String())
-			}
-			slices.Sort(authorStrings)
-
-			underline := strings.Repeat("-", len(repoInfo.Name))
-			parts = append(parts, repoInfo.Name+"\n"+underline+"\n"+strings.Join(authorStrings, "\n"))
-		}
-		fmt.Println(strings.Join(parts, "\n\n"))
-	} else {
-		allAuthors := make(map[CommitAuthor]struct{})
-		for _, repoInfo := range repositoryInfoList {
-			for author := range repoInfo.CommitAuthors {
-				allAuthors[author] = struct{}{}
-			}
-		}
-
-		authorStrings := make([]string, 0, len(allAuthors))
-		for author := range allAuthors {
-			authorStrings = append(authorStrings, author.String())
-		}
-		slices.Sort(authorStrings)
-
-		fmt.Println(strings.Join(authorStrings, "\n"))
-	}
 }
