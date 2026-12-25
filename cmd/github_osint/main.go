@@ -44,6 +44,10 @@ import (
 // beyond its first years, so that a search of the larger ones is asked for knowingly.
 const defaultMaxScanGigabytes = 150
 
+// maxMaxScanGigabytes is the largest scan limit taken: far more than the datasets hold, and far less than what no
+// longer fits in a number of bytes.
+const maxMaxScanGigabytes = 1_000_000
+
 // defaultPeriods are the years of GH Archive in which most commits were made with an address of one's own, before
 // GitHub's noreply addresses, and which are the cheapest to search.
 const defaultPeriods = "2011-2015"
@@ -457,6 +461,31 @@ func newDomainSearch(domain string, dataset string, periods string) (*domain_sea
 	}
 }
 
+// checkDomainOptions refuses the options of a domain search that would have it do other than what was asked for:
+// periods given for a dataset that has none, which would be passed over and the whole dataset searched instead, and
+// a scan limit that allows nothing.
+func checkDomainOptions(dataset string, periodsGiven bool, maxScanGigabytes int) error {
+	if periodsGiven && dataset != domain_search.DatasetArchive {
+		return altshiftErrors.NewWithTrace(
+			fmt.Errorf(
+				"%w: --periods are of the %s dataset, and the dataset is %s",
+				altshiftErrors.ErrValidationError, domain_search.DatasetArchive, dataset,
+			),
+		)
+	}
+	if maxScanGigabytes <= 0 || maxScanGigabytes > maxMaxScanGigabytes {
+		return altshiftErrors.NewWithTrace(
+			fmt.Errorf(
+				"%w: --max-scan-gb is not between 1 and %d",
+				altshiftErrors.ErrValidationError, maxMaxScanGigabytes,
+			),
+			maxScanGigabytes,
+		)
+	}
+
+	return nil
+}
+
 // domainSearchOptions are how a search for a domain's commits is to be run, if at all.
 type domainSearchOptions struct {
 	// maxScanGigabytes is the most the search may scan.
@@ -676,6 +705,10 @@ func main() {
 			),
 		},
 	}
+	periodsOption := option.WithDefault(
+		option.NewStringOption(0, "periods", "The periods of GH Archive to search, for the archive dataset only: years (2015), months (201506) and ranges of either (2011-2015), separated by commas. A year from 2020 on is 3000 to 5000 GB.", false, &periods),
+		defaultPeriods,
+	)
 	domainGroup := &argument_parser.Group{
 		Title: "Searching for a domain's commits",
 		Options: []option.Option{
@@ -688,10 +721,7 @@ func main() {
 				),
 				domain_search.DatasetCommits,
 			),
-			option.WithDefault(
-				option.NewStringOption(0, "periods", "The periods of GH Archive to search: years (2015), months (201506) and ranges of either (2011-2015), separated by commas. A year from 2020 on is 3000 to 5000 GB.", false, &periods),
-				defaultPeriods,
-			),
+			periodsOption,
 			option.WithDefault(
 				option.NewIntOption(0, "max-scan-gb", "The most gigabytes a search may scan, which is what it is billed for. A search that would scan more is not run.", false, &maxScanGigabytes),
 				strconv.Itoa(defaultMaxScanGigabytes),
@@ -760,6 +790,13 @@ func main() {
 		if project == "" {
 			fmt.Fprintln(os.Stderr, "--domain takes --project, the Google Cloud project the queries are billed to.")
 			os.Exit(1)
+		}
+
+		if err := checkDomainOptions(dataset, parser.Given(periodsOption), maxScanGigabytes); err != nil {
+			logger.FatalWithExitingMessage(
+				"The options of the search for the domain's commits do not go together.",
+				altshiftErrors.New(fmt.Errorf("check domain options: %w", err), dataset, periods, maxScanGigabytes),
+			)
 		}
 
 		search, err := newDomainSearch(domain, dataset, periods)

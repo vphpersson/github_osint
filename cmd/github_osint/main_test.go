@@ -842,6 +842,44 @@ func TestSearchDomain(t *testing.T) {
 	}
 }
 
+// TestCheckDomainOptions checks that periods are refused for the dataset that would pass them over and search all
+// of itself instead.
+func TestCheckDomainOptions(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name             string
+		dataset          string
+		periodsGiven     bool
+		maxScanGigabytes int
+		expectedError    bool
+	}{
+		{name: "commits", dataset: "commits", maxScanGigabytes: 150},
+		{name: "archive with its default periods", dataset: "archive", maxScanGigabytes: 150},
+		{name: "archive with periods", dataset: "archive", periodsGiven: true, maxScanGigabytes: 150},
+		{name: "commits with periods", dataset: "commits", periodsGiven: true, maxScanGigabytes: 150, expectedError: true},
+		{name: "the smallest limit", dataset: "commits", maxScanGigabytes: 1},
+		{name: "the largest limit", dataset: "commits", maxScanGigabytes: 1_000_000},
+		{name: "no limit", dataset: "commits", expectedError: true},
+		{name: "a negative limit", dataset: "commits", maxScanGigabytes: -5, expectedError: true},
+		{name: "a limit beyond the largest", dataset: "commits", maxScanGigabytes: 1_000_001, expectedError: true},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			err := checkDomainOptions(testCase.dataset, testCase.periodsGiven, testCase.maxScanGigabytes)
+			if (err != nil) != testCase.expectedError {
+				t.Fatalf("checkDomainOptions() error = %v, expected an error: %v", err, testCase.expectedError)
+			}
+			if err != nil && !errors.Is(err, altshiftErrors.ErrValidationError) {
+				t.Errorf("error = %v, expected a validation error", err)
+			}
+		})
+	}
+}
+
 func TestConfirmed(t *testing.T) {
 	t.Parallel()
 

@@ -240,7 +240,7 @@ const archiveTableQuery = `  SELECT
       WHEN STRPOS(repo.name, '/') > 0 THEN repo.name
       ELSE COALESCE(REGEXP_EXTRACT(repo.url, r'github\.[a-z]+/(?:repos/)?([^/]+/[^/]+)$'), repo.name, '')
     END AS repository,
-    actor.login AS pusher,
+    NULLIF(actor.login, '') AS pusher,
     created_at,
     payload
   FROM ` + "`githubarchive.%s`" + `
