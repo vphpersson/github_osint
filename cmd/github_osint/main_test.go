@@ -578,8 +578,8 @@ func TestNewDomainSearch(t *testing.T) {
 	}
 }
 
-// TestSearchDomain checks that a search is run only when it is no dry run and scans no more than the limit, since
-// running it is what costs.
+// TestSearchDomain checks that a search is run only when it is no dry run, scans no more than the limit, is free where
+// that is asked for, and has been said yes to, since running it is what costs.
 func TestSearchDomain(t *testing.T) {
 	t.Parallel()
 
@@ -588,20 +588,76 @@ func TestSearchDomain(t *testing.T) {
 		`"rows":[{"f":[{"v":"user/repository"},{"v":"author"},{"v":"0123abc@example.com"},{"v":"User"},{"v":""},` +
 		`{"v":"1"},{"v":"1.4E9"},{"v":"1.4E9"}]}]}`
 
+	// usedBytes that leave 124.8 GB of the free tebibyte, as a job the project ran earlier in the month.
+	const mostlyUsed = "974709063680"
+
 	testCases := []struct {
 		name             string
 		scanBytes        string
 		maxScanGigabytes int
 		dryRun           bool
-		refuseEstimate   bool
-		expectedRuns     int
-		expectedOutput   string
-		expectedError    error
+		freeOnly         bool
+		assumeYes        bool
+		// answer is what is typed at the question, and usedBytes what the month's queries have been billed for.
+		answer         string
+		usedBytes      string
+		refuseEstimate bool
+		refuseJobs     bool
+		expectedRuns   int
+		expectedAsked  bool
+		expectedOutput string
+		expectedError  error
 	}{
 		{
-			name:             "within the limit",
+			name:             "within the limit, said yes to",
 			scanBytes:        "137800000000",
 			maxScanGigabytes: 150,
+			answer:           "y\n",
+			expectedRuns:     1,
+			expectedAsked:    true,
+			expectedOutput:   "user/repository\n",
+		},
+		{
+			name:             "a whole word for an answer",
+			scanBytes:        "137800000000",
+			maxScanGigabytes: 150,
+			answer:           " YES \n",
+			expectedRuns:     1,
+			expectedAsked:    true,
+			expectedOutput:   "user/repository\n",
+		},
+		{
+			name:             "said no to",
+			scanBytes:        "137800000000",
+			maxScanGigabytes: 150,
+			answer:           "n\n",
+			expectedAsked:    true,
+		},
+		{
+			name:             "an empty answer",
+			scanBytes:        "137800000000",
+			maxScanGigabytes: 150,
+			answer:           "\n",
+			expectedAsked:    true,
+		},
+		{
+			name:             "no answer to read",
+			scanBytes:        "137800000000",
+			maxScanGigabytes: 150,
+			expectedAsked:    true,
+		},
+		{
+			name:             "another answer",
+			scanBytes:        "137800000000",
+			maxScanGigabytes: 150,
+			answer:           "yep\n",
+			expectedAsked:    true,
+		},
+		{
+			name:             "not asked",
+			scanBytes:        "137800000000",
+			maxScanGigabytes: 150,
+			assumeYes:        true,
 			expectedRuns:     1,
 			expectedOutput:   "user/repository\n",
 		},
@@ -609,13 +665,15 @@ func TestSearchDomain(t *testing.T) {
 			name:             "at the limit",
 			scanBytes:        "150000000000",
 			maxScanGigabytes: 150,
+			assumeYes:        true,
 			expectedRuns:     1,
 			expectedOutput:   "user/repository\n",
 		},
 		{
-			name:             "beyond the limit",
+			name:             "beyond the limit, whatever the answer",
 			scanBytes:        "150000000001",
 			maxScanGigabytes: 150,
+			assumeYes:        true,
 			expectedError:    errScanLimitExceeded,
 		},
 		{
@@ -623,18 +681,68 @@ func TestSearchDomain(t *testing.T) {
 			scanBytes:        "137800000000",
 			maxScanGigabytes: 150,
 			dryRun:           true,
+			assumeYes:        true,
 		},
 		{
 			name:             "dry run beyond the limit",
 			scanBytes:        "772000000000",
 			maxScanGigabytes: 150,
 			dryRun:           true,
+			assumeYes:        true,
 		},
 		{
 			name:             "the estimate fails",
 			maxScanGigabytes: 150,
+			assumeYes:        true,
 			refuseEstimate:   true,
 			expectedError:    altshiftHttpErrors.ErrNon2xxStatusCode,
+		},
+		{
+			name:             "free only, and free",
+			scanBytes:        "124802564096",
+			maxScanGigabytes: 150,
+			freeOnly:         true,
+			assumeYes:        true,
+			usedBytes:        mostlyUsed,
+			expectedRuns:     1,
+			expectedOutput:   "user/repository\n",
+		},
+		{
+			name:             "free only, and a byte beyond what is left",
+			scanBytes:        "124802564097",
+			maxScanGigabytes: 150,
+			freeOnly:         true,
+			assumeYes:        true,
+			usedBytes:        mostlyUsed,
+			expectedError:    errNotFree,
+		},
+		{
+			name:             "not free, but not asked to be",
+			scanBytes:        "137800000000",
+			maxScanGigabytes: 150,
+			assumeYes:        true,
+			usedBytes:        mostlyUsed,
+			expectedRuns:     1,
+			expectedOutput:   "user/repository\n",
+		},
+		{
+			name:             "free only, with what is left unknown",
+			scanBytes:        "1",
+			maxScanGigabytes: 150,
+			freeOnly:         true,
+			assumeYes:        true,
+			refuseJobs:       true,
+			expectedError:    altshiftHttpErrors.ErrNon2xxStatusCode,
+		},
+		{
+			name:             "what is left unknown, and still asked",
+			scanBytes:        "137800000000",
+			maxScanGigabytes: 150,
+			answer:           "y\n",
+			refuseJobs:       true,
+			expectedRuns:     1,
+			expectedAsked:    true,
+			expectedOutput:   "user/repository\n",
 		},
 	}
 
@@ -645,11 +753,25 @@ func TestSearchDomain(t *testing.T) {
 			var mutex sync.Mutex
 			var runs int
 			server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+				writer.Header().Set("Content-Type", "application/json")
+
+				if strings.HasSuffix(request.URL.Path, "/jobs") {
+					if testCase.refuseJobs {
+						writer.WriteHeader(http.StatusForbidden)
+						return
+					}
+					usedBytes := testCase.usedBytes
+					if usedBytes == "" {
+						usedBytes = "0"
+					}
+					_, _ = writer.Write([]byte(`{"jobs":[{"statistics":{"query":{"totalBytesBilled":"` + usedBytes + `"}}}]}`))
+					return
+				}
+
 				data, _ := io.ReadAll(request.Body)
 				var body map[string]any
 				_ = json.Unmarshal(data, &body)
 
-				writer.Header().Set("Content-Type", "application/json")
 				if body["dryRun"] == true {
 					if testCase.refuseEstimate {
 						writer.WriteHeader(http.StatusForbidden)
@@ -683,13 +805,20 @@ func TestSearchDomain(t *testing.T) {
 				t.Fatalf("newDomainSearch() error = %v", err)
 			}
 
-			var output bytes.Buffer
+			var output, question bytes.Buffer
 			err = searchDomain(
 				t.Context(),
 				searcher,
 				search,
-				testCase.maxScanGigabytes,
-				testCase.dryRun,
+				&domainSearchOptions{
+					maxScanGigabytes: testCase.maxScanGigabytes,
+					dryRun:           testCase.dryRun,
+					freeOnly:         testCase.freeOnly,
+					assumeYes:        testCase.assumeYes,
+					answers:          strings.NewReader(testCase.answer),
+					question:         &question,
+					now:              time.Date(2026, time.December, 25, 14, 0, 0, 0, time.UTC),
+				},
 				&matchPrinter{writer: &output},
 			)
 			if testCase.expectedError != nil {
@@ -703,8 +832,48 @@ func TestSearchDomain(t *testing.T) {
 			if runs != testCase.expectedRuns {
 				t.Errorf("the search was run %d times, expected %d", runs, testCase.expectedRuns)
 			}
+			if asked := strings.Contains(question.String(), "Run the search? [y/N]"); asked != testCase.expectedAsked {
+				t.Errorf("asked = %t (%q), expected %t", asked, question.String(), testCase.expectedAsked)
+			}
 			if output.String() != testCase.expectedOutput {
 				t.Errorf("output = %q, expected %q", output.String(), testCase.expectedOutput)
+			}
+		})
+	}
+}
+
+func TestConfirmed(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name     string
+		answers  io.Reader
+		expected bool
+		// expectedLineEnd is whether the question's line is ended for want of an answer that ended it.
+		expectedLineEnd bool
+	}{
+		{name: "y", answers: strings.NewReader("y\n"), expected: true},
+		{name: "yes with no line end", answers: strings.NewReader("Yes"), expected: true, expectedLineEnd: true},
+		{name: "n", answers: strings.NewReader("n\n")},
+		{name: "only the first line counts", answers: strings.NewReader("\ny\n")},
+		{name: "nothing", answers: strings.NewReader(""), expectedLineEnd: true},
+		{name: "nowhere to read from", expectedLineEnd: true},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			var question bytes.Buffer
+			if got := confirmed(&question, testCase.answers, "Run the search?"); got != testCase.expected {
+				t.Errorf("confirmed() = %t, expected %t", got, testCase.expected)
+			}
+			expectedQuestion := "Run the search? [y/N] "
+			if testCase.expectedLineEnd {
+				expectedQuestion += "\n"
+			}
+			if question.String() != expectedQuestion {
+				t.Errorf("question = %q, expected %q", question.String(), expectedQuestion)
 			}
 		})
 	}

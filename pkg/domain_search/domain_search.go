@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -37,6 +38,9 @@ const (
 	// DollarsPerTebibyte is what BigQuery bills an on-demand query for each tebibyte it scans, in the US multi-region
 	// the public datasets are in, as of December 2026. The first tebibyte of a month is free.
 	DollarsPerTebibyte = 6.25
+
+	// FreeBytesPerMonth is what a billing account's on-demand queries may scan in a month before they are billed.
+	FreeBytesPerMonth = bytesPerTebibyte
 
 	bytesPerGigabyte = 1_000_000_000
 	bytesPerTebibyte = 1 << 40
@@ -353,6 +357,69 @@ func (searcher *Searcher) Estimate(ctx context.Context, search *Search) (int64, 
 	}
 
 	return response.TotalBytesProcessed, nil
+}
+
+// pacific is the time zone Google's billing months are kept in, without its daylight saving time, which a month's
+// first hours are told apart well enough without.
+var pacific = time.FixedZone("PST", -8*60*60)
+
+// monthStart returns when the month now is in began, by the earlier of UTC and Pacific time. Which of them the free
+// allowance is renewed by is not documented, and counting from the earlier counts more as used, never less.
+func monthStart(now time.Time) time.Time {
+	start := func(location *time.Location) time.Time {
+		local := now.In(location)
+
+		return time.Date(local.Year(), local.Month(), 1, 0, 0, 0, 0, location)
+	}
+
+	utcStart, pacificStart := start(time.UTC), start(pacific)
+	if pacificStart.Before(utcStart) {
+		return pacificStart
+	}
+
+	return utcStart
+}
+
+// BilledThisMonth returns the bytes the project's queries have been billed for in the month now is in, whoever ran
+// them, from the project's list of jobs. Asking runs no query and costs nothing; it takes bigquery.jobs.listAll.
+//
+// FreeBytesPerMonth less this is what is left of the month's free allowance, as far as one project can tell: the
+// allowance belongs to the billing account, and the queries of its other projects draw on it unseen from here.
+func (searcher *Searcher) BilledThisMonth(ctx context.Context, now time.Time) (int64, error) {
+	if searcher.Client == nil {
+		return 0, altshiftErrors.NewWithTrace(nil_error.New("client"))
+	}
+
+	jobs, err := searcher.Client.ListJobs(
+		ctx,
+		searcher.Project,
+		url.Values{
+			"allUsers":        {"true"},
+			"minCreationTime": {strconv.FormatInt(monthStart(now).UnixMilli(), 10)},
+			"maxResults":      {"1000"},
+		},
+	)
+	if err != nil {
+		return 0, altshiftErrors.New(fmt.Errorf("list jobs: %w", err))
+	}
+
+	var billedBytes int64
+	for _, job := range jobs {
+		billedBytes += job.BytesBilled()
+	}
+
+	return billedBytes, nil
+}
+
+// BilledBytes returns how many of the bytes a search scans are billed, where the month's queries have been billed
+// billedBytes already: those beyond what is left of the free allowance.
+func BilledBytes(scanBytes int64, billedBytes int64) int64 {
+	return max(0, scanBytes-FreeBytes(billedBytes))
+}
+
+// FreeBytes returns what is left of the month's free allowance, where its queries have been billed billedBytes.
+func FreeBytes(billedBytes int64) int64 {
+	return max(0, FreeBytesPerMonth-max(0, billedBytes))
 }
 
 // Run runs the search and hands what it finds to onMatches, a page at a time, ordered by repository. It returns the

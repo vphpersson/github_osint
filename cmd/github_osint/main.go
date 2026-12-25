@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -22,6 +23,7 @@ import (
 	"github.com/altshiftab/utils_go/pkg/cloud/gcp"
 	"github.com/altshiftab/utils_go/pkg/cloud/gcp/bigquery"
 	"github.com/altshiftab/utils_go/pkg/cloud/gcp/bigquery/bigquery_config"
+	altshiftContext "github.com/altshiftab/utils_go/pkg/context"
 	altshiftErrors "github.com/altshiftab/utils_go/pkg/errors"
 	altshiftHttpErrors "github.com/altshiftab/utils_go/pkg/http/errors"
 	"github.com/altshiftab/utils_go/pkg/http/types/fetch_config"
@@ -50,7 +52,10 @@ const defaultPeriods = "2011-2015"
 // the tools that run a command with a token of theirs set them.
 var accessTokenVariables = []string{"GOOGLE_OAUTH_ACCESS_TOKEN", "CLOUDSDK_AUTH_ACCESS_TOKEN"}
 
-var errScanLimitExceeded = errors.New("scan limit exceeded")
+var (
+	errScanLimitExceeded = errors.New("scan limit exceeded")
+	errNotFree           = errors.New("not free")
+)
 
 // defaultMaxCommits keeps a search for an address with millions of commits from running for hours.
 const defaultMaxCommits = 10000
@@ -452,14 +457,54 @@ func newDomainSearch(domain string, dataset string, periods string) (*domain_sea
 	}
 }
 
-// searchDomain says what a search for a domain's commits would scan and cost and then, unless it is a dry run or
-// would scan more than maxScanGigabytes, runs it and prints what it finds.
+// domainSearchOptions are how a search for a domain's commits is to be run, if at all.
+type domainSearchOptions struct {
+	// maxScanGigabytes is the most the search may scan.
+	maxScanGigabytes int
+	// dryRun stops at saying what the search would scan and cost.
+	dryRun bool
+	// freeOnly refuses a search that what is left of the month's free allowance does not cover.
+	freeOnly bool
+	// assumeYes runs the search without asking first.
+	assumeYes bool
+	// answers is where the answer to the question whether to run the search is read from, and question where the
+	// question is written.
+	answers  io.Reader
+	question io.Writer
+	now      time.Time
+}
+
+// confirmed asks a question and reports whether the answer read was yes. No answer, as when nothing is there to
+// give one, is a no.
+func confirmed(question io.Writer, answers io.Reader, text string) bool {
+	_, _ = fmt.Fprint(question, text+" [y/N] ")
+
+	var answer string
+	if answers != nil {
+		answer, _ = bufio.NewReader(answers).ReadString('\n')
+	}
+	// An answer typed ends the question's line; with none, or one cut short, the line is still to be ended.
+	if !strings.HasSuffix(answer, "\n") {
+		_, _ = fmt.Fprintln(question)
+	}
+
+	switch strings.ToLower(strings.TrimSpace(answer)) {
+	case "y", "yes":
+		return true
+	default:
+		return false
+	}
+}
+
+// searchDomain says what a search for a domain's commits would scan and what it would cost, given what the project's
+// queries have used of the month's free allowance, and asks whether to run it. It runs the search and prints what it
+// finds unless it is a dry run, would scan more than the limit, would cost something where only a free search is
+// wanted, or the answer is no.
 func searchDomain(
 	ctx context.Context,
 	searcher *domain_search.Searcher,
 	search *domain_search.Search,
-	maxScanGigabytes int,
-	dryRun bool,
+	options *domainSearchOptions,
 	printer *matchPrinter,
 ) error {
 	scanBytes, err := searcher.Estimate(ctx, search)
@@ -467,22 +512,69 @@ func searchDomain(
 		return altshiftErrors.New(fmt.Errorf("estimate: %w", err))
 	}
 
-	slog.Info(fmt.Sprintf(
-		"The search scans %.1f GB, billed at about $%.2f where the month's free tebibyte is used up.",
-		domain_search.Gigabytes(scanBytes), domain_search.Dollars(scanBytes),
-	))
-	if dryRun {
+	// What the search costs is known only as far as what the month's queries have used is.
+	costKnown := true
+	usedBytes, err := searcher.BilledThisMonth(ctx, options.now)
+	if err != nil {
+		if options.freeOnly {
+			return altshiftErrors.New(fmt.Errorf("billed this month: %w", err))
+		}
+
+		costKnown = false
+		slog.WarnContext(
+			altshiftContext.WithError(ctx, altshiftErrors.New(fmt.Errorf("billed this month: %w", err))),
+			"What the project's queries have used of the month's free tebibyte could not be looked up.",
+		)
+	}
+
+	billedBytes := domain_search.BilledBytes(scanBytes, usedBytes)
+	switch {
+	case !costKnown:
+		slog.Info(fmt.Sprintf(
+			"The search scans %.1f GB, billed at about $%.2f where the month's free tebibyte is used up.",
+			domain_search.Gigabytes(scanBytes), domain_search.Dollars(scanBytes),
+		))
+	case billedBytes == 0:
+		slog.Info(fmt.Sprintf(
+			"The search scans %.1f GB. The project's queries this month have used %.1f GB of the free tebibyte, "+
+				"which leaves %.1f GB, so the search is free.",
+			domain_search.Gigabytes(scanBytes), domain_search.Gigabytes(usedBytes),
+			domain_search.Gigabytes(domain_search.FreeBytes(usedBytes)),
+		))
+	default:
+		slog.Info(fmt.Sprintf(
+			"The search scans %.1f GB. The project's queries this month have used %.1f GB of the free tebibyte, "+
+				"which leaves %.1f GB, so the search costs about $%.2f.",
+			domain_search.Gigabytes(scanBytes), domain_search.Gigabytes(usedBytes),
+			domain_search.Gigabytes(domain_search.FreeBytes(usedBytes)), domain_search.Dollars(billedBytes),
+		))
+	}
+	if options.dryRun {
 		return nil
 	}
 
-	maxBytes := domain_search.GigabytesToBytes(maxScanGigabytes)
+	maxBytes := domain_search.GigabytesToBytes(options.maxScanGigabytes)
 	if scanBytes > maxBytes {
 		return altshiftErrors.NewWithTrace(
 			fmt.Errorf(
 				"%w: the search scans %.1f GB and --max-scan-gb allows %d",
-				errScanLimitExceeded, domain_search.Gigabytes(scanBytes), maxScanGigabytes,
+				errScanLimitExceeded, domain_search.Gigabytes(scanBytes), options.maxScanGigabytes,
 			),
 		)
+	}
+	if options.freeOnly && billedBytes > 0 {
+		return altshiftErrors.NewWithTrace(
+			fmt.Errorf(
+				"%w: %.1f GB of the search is beyond the month's free tebibyte",
+				errNotFree, domain_search.Gigabytes(billedBytes),
+			),
+		)
+	}
+
+	if !options.assumeYes && !confirmed(options.question, options.answers, "Run the search?") {
+		slog.Info("The search was not run. --yes runs it without asking.")
+
+		return nil
 	}
 
 	if _, err := searcher.Run(ctx, search, maxBytes, printer.print); err != nil {
@@ -563,6 +655,8 @@ func main() {
 	var maxScanGigabytes int
 	var dryRun bool
 	var details bool
+	var freeOnly bool
+	var assumeYes bool
 
 	userGroup := &argument_parser.Group{
 		Title: "Scanning a user's repositories",
@@ -603,6 +697,8 @@ func main() {
 				strconv.Itoa(defaultMaxScanGigabytes),
 			),
 			option.NewBoolOption('n', "dry-run", "Say what the search would scan and cost, and do not run it. This costs nothing.", false, &dryRun),
+			option.NewBoolOption(0, "free", "Do not run a search that what is left of the month's free tebibyte does not cover in full.", false, &freeOnly),
+			option.NewBoolOption('y', "yes", "Run the search without asking first.", false, &assumeYes),
 			option.NewBoolOption(0, "details", "List every match rather than the repositories, as tab-separated fields: repository, author or committer, email address, name, the accounts that pushed, commits, first date and last date.", false, &details),
 		},
 	}
@@ -618,7 +714,11 @@ func main() {
 			"An email address is looked up with GitHub's commit search, which covers default branches only " +
 			"and leaves out most forks.\n" +
 			"A domain is looked up in public BigQuery datasets instead, with no GitHub token, as GitHub's search " +
-			"takes whole addresses only. BigQuery bills the project for what a query scans, whatever it finds. " +
+			"takes whole addresses only. BigQuery bills the project for what a query scans, whatever it finds, " +
+			"beyond a tebibyte a month that is free. What is left of that is worked out from the queries the " +
+			"project has run in the month; the allowance is the billing account's, so the queries of its other " +
+			"projects, which are not seen, draw on it too. A search is run once it has been said what it costs " +
+			"and the question whether to run it has been answered with a yes. " +
 			"It is authenticated to with the access token in GOOGLE_OAUTH_ACCESS_TOKEN or " +
 			"CLOUDSDK_AUTH_ACCESS_TOKEN, or else with the application default credentials. " +
 			"The datasets hash what is before the at sign in most addresses, so a search finds repositories, " +
@@ -680,7 +780,16 @@ func main() {
 
 		searcher := &domain_search.Searcher{Client: bigQueryClient, Project: project}
 		printer := &matchPrinter{writer: os.Stdout, details: details}
-		if err := searchDomain(ctx, searcher, search, maxScanGigabytes, dryRun, printer); err != nil {
+		searchOptions := &domainSearchOptions{
+			maxScanGigabytes: maxScanGigabytes,
+			dryRun:           dryRun,
+			freeOnly:         freeOnly,
+			assumeYes:        assumeYes,
+			answers:          os.Stdin,
+			question:         os.Stderr,
+			now:              time.Now(),
+		}
+		if err := searchDomain(ctx, searcher, search, searchOptions, printer); err != nil {
 			logger.FatalWithExitingMessage(
 				"An error occurred when searching for the domain's commits.",
 				altshiftErrors.New(fmt.Errorf("search domain: %w", err), domain, dataset),

@@ -276,8 +276,12 @@ type fakeBigQuery struct {
 	response  string
 	status    int
 
-	mutex  sync.Mutex
-	bodies []map[string]any
+	// jobs is the answer to a listing of the project's jobs, which is refused where there is none.
+	jobs string
+
+	mutex      sync.Mutex
+	bodies     []map[string]any
+	jobQueries []url.Values
 }
 
 func (fake *fakeBigQuery) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
@@ -290,6 +294,18 @@ func (fake *fakeBigQuery) ServeHTTP(writer http.ResponseWriter, request *http.Re
 	fake.mutex.Unlock()
 
 	writer.Header().Set("Content-Type", "application/json")
+	if request.URL.Path == "/bigquery/v2/projects/test-project/jobs" {
+		fake.mutex.Lock()
+		fake.jobQueries = append(fake.jobQueries, request.URL.Query())
+		fake.mutex.Unlock()
+
+		if fake.jobs == "" {
+			writer.WriteHeader(http.StatusForbidden)
+			return
+		}
+		_, _ = writer.Write([]byte(fake.jobs))
+		return
+	}
 	if request.URL.Path != "/bigquery/v2/projects/test-project/queries" {
 		writer.WriteHeader(http.StatusNotFound)
 		return
@@ -598,5 +614,135 @@ func TestSizes(t *testing.T) {
 
 	if got := GigabytesToBytes(150); got != 150_000_000_000 {
 		t.Errorf("GigabytesToBytes(150) = %d, expected 150000000000", got)
+	}
+}
+
+func TestMonthStart(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name     string
+		now      time.Time
+		expected time.Time
+	}{
+		{
+			name:     "mid-month",
+			now:      time.Date(2026, time.December, 25, 14, 0, 0, 0, time.UTC),
+			expected: time.Date(2026, time.December, 1, 0, 0, 0, 0, time.UTC),
+		},
+		{
+			// It is still November by Pacific time, so November's queries may still count.
+			name:     "the first hours of a month in UTC",
+			now:      time.Date(2026, time.December, 1, 3, 0, 0, 0, time.UTC),
+			expected: time.Date(2026, time.November, 1, 8, 0, 0, 0, time.UTC),
+		},
+		{
+			name:     "once the month has begun by Pacific time too",
+			now:      time.Date(2026, time.December, 1, 8, 0, 0, 0, time.UTC),
+			expected: time.Date(2026, time.December, 1, 0, 0, 0, 0, time.UTC),
+		},
+		{
+			name:     "another time zone",
+			now:      time.Date(2027, time.January, 1, 0, 30, 0, 0, time.FixedZone("CET", 60*60)),
+			expected: time.Date(2026, time.December, 1, 0, 0, 0, 0, time.UTC),
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			if got := monthStart(testCase.now); !got.Equal(testCase.expected) {
+				t.Errorf("monthStart() = %v, expected %v", got.UTC(), testCase.expected)
+			}
+		})
+	}
+}
+
+func TestSearcherBilledThisMonth(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, time.December, 25, 14, 0, 0, 0, time.UTC)
+
+	testCases := []struct {
+		name          string
+		jobs          string
+		expected      int64
+		expectedError bool
+	}{
+		{
+			name: "queries, a cached one and a job that is no query",
+			jobs: `{"jobs":[{"id":"a","statistics":{"query":{"totalBytesBilled":"132069195776"}}},` +
+				`{"id":"b","statistics":{"query":{"totalBytesBilled":"748953796608"}}},` +
+				`{"id":"c","statistics":{"query":{"cacheHit":true}}},{"id":"d","statistics":{}}]}`,
+			expected: 881_022_992_384,
+		},
+		{name: "no jobs", jobs: `{}`},
+		{name: "refused", expectedError: true},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			fake := &fakeBigQuery{jobs: testCase.jobs}
+			searcher := newSearcher(t, fake)
+
+			billedBytes, err := searcher.BilledThisMonth(t.Context(), now)
+			if (err != nil) != testCase.expectedError {
+				t.Fatalf("BilledThisMonth() error = %v, expected an error: %v", err, testCase.expectedError)
+			}
+			if billedBytes != testCase.expected {
+				t.Errorf("BilledThisMonth() = %d, expected %d", billedBytes, testCase.expected)
+			}
+
+			// Everyone's jobs since the month began, and nothing that runs a query.
+			if len(fake.jobQueries) != 1 || len(fake.bodies) != 1 {
+				t.Fatalf("job listings = %d of %d requests, expected 1 of 1", len(fake.jobQueries), len(fake.bodies))
+			}
+			query := fake.jobQueries[0]
+			if query.Get("allUsers") != "true" || query.Get("minCreationTime") != "1796083200000" {
+				t.Errorf("job listing query = %q, expected everyone's jobs since 2026-12-01", query.Encode())
+			}
+		})
+	}
+
+	if _, err := (&Searcher{Project: "test-project"}).BilledThisMonth(t.Context(), now); err == nil {
+		t.Error("BilledThisMonth() with no client: no error")
+	}
+}
+
+func TestFreeAndBilledBytes(t *testing.T) {
+	t.Parallel()
+
+	const tebibyte = 1 << 40
+
+	testCases := []struct {
+		name           string
+		scanBytes      int64
+		billedBytes    int64
+		expectedFree   int64
+		expectedBilled int64
+	}{
+		{name: "nothing used", scanBytes: 100, expectedFree: tebibyte},
+		{name: "fits in what is left", scanBytes: 100, billedBytes: tebibyte - 100, expectedFree: 100},
+		{name: "one byte beyond", scanBytes: 101, billedBytes: tebibyte - 100, expectedFree: 100, expectedBilled: 1},
+		{name: "allowance used up", scanBytes: 100, billedBytes: tebibyte, expectedBilled: 100},
+		{name: "allowance long used up", scanBytes: 100, billedBytes: 5 * tebibyte, expectedBilled: 100},
+		{name: "larger than a whole allowance", scanBytes: 3 * tebibyte, expectedFree: tebibyte, expectedBilled: 2 * tebibyte},
+		{name: "a negative total", scanBytes: 100, billedBytes: -5, expectedFree: tebibyte},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			if got := FreeBytes(testCase.billedBytes); got != testCase.expectedFree {
+				t.Errorf("FreeBytes() = %d, expected %d", got, testCase.expectedFree)
+			}
+			if got := BilledBytes(testCase.scanBytes, testCase.billedBytes); got != testCase.expectedBilled {
+				t.Errorf("BilledBytes() = %d, expected %d", got, testCase.expectedBilled)
+			}
+		})
 	}
 }
