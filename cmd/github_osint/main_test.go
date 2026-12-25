@@ -1,18 +1,27 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
+	"github.com/altshiftab/utils_go/pkg/cloud/gcp/bigquery"
+	"github.com/altshiftab/utils_go/pkg/cloud/gcp/bigquery/bigquery_config"
 	altshiftErrors "github.com/altshiftab/utils_go/pkg/errors"
 	altshiftHttpErrors "github.com/altshiftab/utils_go/pkg/http/errors"
+	"github.com/altshiftab/utils_go/pkg/http/types/fetch_config"
 
+	"github.com/Motmedel/github_osint/pkg/domain_search"
 	"github.com/Motmedel/github_osint/pkg/github"
 	"github.com/Motmedel/github_osint/pkg/github/github_config"
 	"github.com/Motmedel/github_osint/pkg/github/types/commit"
@@ -458,5 +467,288 @@ func TestProcessRepository(t *testing.T) {
 
 	if len(returned) != 14 || !slices.Equal(printed, returned) {
 		t.Errorf("printed %q, returned %q, expected the same 14 authors", printed, returned)
+	}
+}
+
+func TestMatchPrinter(t *testing.T) {
+	t.Parallel()
+
+	day := time.Date(2015, time.June, 15, 13, 0, 0, 0, time.UTC)
+	pages := [][]*domain_search.Match{
+		{
+			{
+				Repository:   "organization/first",
+				Role:         "author",
+				EmailAddress: "0123abc@example.com",
+				Name:         "User\tName",
+				Pushers:      []string{"pusher", "other-pusher"},
+				Commits:      2,
+				First:        day,
+				Last:         day.AddDate(0, 1, 0),
+			},
+			nil,
+			{Repository: "organization/first", Role: "committer", EmailAddress: "0123abc@example.com", Commits: 1},
+			{Role: "author", EmailAddress: "4567def@example.com", Name: "Line\nBreak\x1b[2J\x07", Commits: 3, First: day, Last: day},
+		},
+		{
+			{Repository: "user/second", Role: "author", EmailAddress: "0123abc@example.com", Commits: 1},
+			{Repository: "organization/first", Role: "author", EmailAddress: "89ab@example.com", Commits: 1},
+		},
+	}
+
+	testCases := []struct {
+		name            string
+		details         bool
+		expected        string
+		expectedUnnamed int
+	}{
+		{
+			name:            "repositories, each once",
+			expected:        "organization/first\nuser/second\n",
+			expectedUnnamed: 1,
+		},
+		{
+			name:    "details, every match",
+			details: true,
+			expected: "organization/first\tauthor\t0123abc@example.com\tUser Name\tpusher,other-pusher\t2\t2015-06-15\t2015-07-15\n" +
+				"organization/first\tcommitter\t0123abc@example.com\t\t\t1\t\t\n" +
+				"?\tauthor\t4567def@example.com\tLine Break [2J\t\t3\t2015-06-15\t2015-06-15\n" +
+				"user/second\tauthor\t0123abc@example.com\t\t\t1\t\t\n" +
+				"organization/first\tauthor\t89ab@example.com\t\t\t1\t\t\n",
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			var output bytes.Buffer
+			printer := &matchPrinter{writer: &output, details: testCase.details}
+			for _, page := range pages {
+				printer.print(page)
+			}
+
+			if output.String() != testCase.expected {
+				t.Errorf("output = %q, expected %q", output.String(), testCase.expected)
+			}
+			if printer.unnamed != testCase.expectedUnnamed {
+				t.Errorf("unnamed = %d, expected %d", printer.unnamed, testCase.expectedUnnamed)
+			}
+		})
+	}
+}
+
+func TestNewDomainSearch(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name          string
+		domain        string
+		dataset       string
+		periods       string
+		expectedError bool
+	}{
+		{name: "commits", domain: "example.com", dataset: "commits"},
+		{name: "commits take no periods", domain: "example.com", dataset: "commits", periods: "never"},
+		{name: "archive", domain: "example.com", dataset: "archive", periods: "2011-2015"},
+		{name: "archive with no periods", domain: "example.com", dataset: "archive", expectedError: true},
+		{name: "archive with no domain name", domain: "example", dataset: "archive", periods: "2015", expectedError: true},
+		{name: "commits with no domain name", domain: "example", dataset: "commits", expectedError: true},
+		{name: "another dataset", domain: "example.com", dataset: "issues", expectedError: true},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			search, err := newDomainSearch(testCase.domain, testCase.dataset, testCase.periods)
+			if (err != nil) != testCase.expectedError {
+				t.Fatalf("newDomainSearch() error = %v, expected an error: %v", err, testCase.expectedError)
+			}
+			if testCase.expectedError {
+				if !errors.Is(err, altshiftErrors.ErrValidationError) {
+					t.Errorf("error = %v, expected a validation error", err)
+				}
+				return
+			}
+			if search == nil {
+				t.Error("no search")
+			}
+		})
+	}
+}
+
+// TestSearchDomain checks that a search is run only when it is no dry run and scans no more than the limit, since
+// running it is what costs.
+func TestSearchDomain(t *testing.T) {
+	t.Parallel()
+
+	const result = `{"jobComplete":true,"totalBytesProcessed":"1","schema":{"fields":[{"name":"repository"},{"name":"role"},` +
+		`{"name":"email"},{"name":"name"},{"name":"pushers"},{"name":"commits"},{"name":"first"},{"name":"last"}]},` +
+		`"rows":[{"f":[{"v":"user/repository"},{"v":"author"},{"v":"0123abc@example.com"},{"v":"User"},{"v":""},` +
+		`{"v":"1"},{"v":"1.4E9"},{"v":"1.4E9"}]}]}`
+
+	testCases := []struct {
+		name             string
+		scanBytes        string
+		maxScanGigabytes int
+		dryRun           bool
+		refuseEstimate   bool
+		expectedRuns     int
+		expectedOutput   string
+		expectedError    error
+	}{
+		{
+			name:             "within the limit",
+			scanBytes:        "137800000000",
+			maxScanGigabytes: 150,
+			expectedRuns:     1,
+			expectedOutput:   "user/repository\n",
+		},
+		{
+			name:             "at the limit",
+			scanBytes:        "150000000000",
+			maxScanGigabytes: 150,
+			expectedRuns:     1,
+			expectedOutput:   "user/repository\n",
+		},
+		{
+			name:             "beyond the limit",
+			scanBytes:        "150000000001",
+			maxScanGigabytes: 150,
+			expectedError:    errScanLimitExceeded,
+		},
+		{
+			name:             "dry run",
+			scanBytes:        "137800000000",
+			maxScanGigabytes: 150,
+			dryRun:           true,
+		},
+		{
+			name:             "dry run beyond the limit",
+			scanBytes:        "772000000000",
+			maxScanGigabytes: 150,
+			dryRun:           true,
+		},
+		{
+			name:             "the estimate fails",
+			maxScanGigabytes: 150,
+			refuseEstimate:   true,
+			expectedError:    altshiftHttpErrors.ErrNon2xxStatusCode,
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			var mutex sync.Mutex
+			var runs int
+			server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+				data, _ := io.ReadAll(request.Body)
+				var body map[string]any
+				_ = json.Unmarshal(data, &body)
+
+				writer.Header().Set("Content-Type", "application/json")
+				if body["dryRun"] == true {
+					if testCase.refuseEstimate {
+						writer.WriteHeader(http.StatusForbidden)
+						return
+					}
+					_, _ = writer.Write([]byte(`{"jobComplete":true,"totalBytesProcessed":"` + testCase.scanBytes + `"}`))
+					return
+				}
+
+				mutex.Lock()
+				runs++
+				mutex.Unlock()
+				_, _ = writer.Write([]byte(result))
+			}))
+			t.Cleanup(server.Close)
+
+			baseUrl, err := url.Parse(server.URL)
+			if err != nil {
+				t.Fatalf("parse the server's url: %v", err)
+			}
+			searcher := &domain_search.Searcher{
+				Client: bigquery.NewClient(
+					bigquery_config.WithBaseUrl(baseUrl),
+					bigquery_config.WithFetchOptions(fetch_config.WithHttpClient(server.Client())),
+				),
+				Project: "test-project",
+			}
+
+			search, err := newDomainSearch("example.com", domain_search.DatasetCommits, "")
+			if err != nil {
+				t.Fatalf("newDomainSearch() error = %v", err)
+			}
+
+			var output bytes.Buffer
+			err = searchDomain(
+				t.Context(),
+				searcher,
+				search,
+				testCase.maxScanGigabytes,
+				testCase.dryRun,
+				&matchPrinter{writer: &output},
+			)
+			if testCase.expectedError != nil {
+				if !errors.Is(err, testCase.expectedError) {
+					t.Errorf("searchDomain() error = %v, expected %v", err, testCase.expectedError)
+				}
+			} else if err != nil {
+				t.Errorf("searchDomain() error = %v", err)
+			}
+
+			if runs != testCase.expectedRuns {
+				t.Errorf("the search was run %d times, expected %d", runs, testCase.expectedRuns)
+			}
+			if output.String() != testCase.expectedOutput {
+				t.Errorf("output = %q, expected %q", output.String(), testCase.expectedOutput)
+			}
+		})
+	}
+}
+
+func TestEnvironmentTokenSource(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name        string
+		environment map[string]string
+		expected    string
+	}{
+		{name: "none"},
+		{name: "empty", environment: map[string]string{"GOOGLE_OAUTH_ACCESS_TOKEN": ""}},
+		{name: "google", environment: map[string]string{"GOOGLE_OAUTH_ACCESS_TOKEN": "first"}, expected: "first"},
+		{name: "gcloud", environment: map[string]string{"CLOUDSDK_AUTH_ACCESS_TOKEN": "second"}, expected: "second"},
+		{
+			name:        "both",
+			environment: map[string]string{"GOOGLE_OAUTH_ACCESS_TOKEN": "first", "CLOUDSDK_AUTH_ACCESS_TOKEN": "second"},
+			expected:    "first",
+		},
+		{name: "another variable", environment: map[string]string{"ACCESS_TOKEN": "third"}},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			source := environmentTokenSource(func(variable string) string { return testCase.environment[variable] })
+			if source == nil {
+				if testCase.expected != "" {
+					t.Error("no token source")
+				}
+				return
+			}
+
+			token, err := source.Token()
+			if err != nil {
+				t.Fatalf("Token() error = %v", err)
+			}
+			if token.AccessToken != testCase.expected {
+				t.Errorf("access token = %q, expected %q", token.AccessToken, testCase.expected)
+			}
+		})
 	}
 }
